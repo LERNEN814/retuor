@@ -25,9 +25,9 @@
    - 混合代理端口保持 `7890`，`table inet retuor` 与 `fw4` / iLink 规则零冲突。
    - **iLink 手机端以下功能无需修改即可继续工作**：代理状态、代理组展示、节点切换、延迟测速、活跃连接管理、模式切换、自动故障转移（watchdog）、出口 IP 质量体检（若保留 OpenClash 的 UCI 配置，则 `ip_check` 读取的端口仍为 `7890`）。
 
-## 阶段二：将 iLink 管理操作完整切换/双后端适配至 Retuor
+## 阶段二：iLink 原生双后端适配（已在 `iLink v1.4.0` 完成）
 
-在停止或卸载 OpenClash 后，iLink 仍依赖以下 OpenClash 路径/UCI/进程名，需在 `iLink` 中统一抽象或优先探测 `retuor`：
+> **`iLink v1.4.0` 起已原生支持 Retuor / OpenClash 双后端自动探测**，详见 [LERNEN814/iLink](https://github.com/LERNEN814/iLink)。升级 iLink 客户端与路由器网关至 `v1.4.0` 即可开箱识别 `Retuor`（包括配置目录、自定义规则、订阅校验、日志、`service-control` 与一键升级恢复）。以下为该阶段适配涉及的关键改造清单（备查）：
 
 1. **`gateway/openclash.lua`**：
    - `current_config()`：优先读 `uci -q get retuor.main.config_file`，回退 `openclash.config.config_path` 与 `/etc/ilink/clash_config`。
