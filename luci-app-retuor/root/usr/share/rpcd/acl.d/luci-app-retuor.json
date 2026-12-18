@@ -1,0 +1,37 @@
+{
+	"luci-app-retuor": {
+		"description": "Grant LuCI access to Retuor proxy manager",
+		"read": {
+			"uci": [ "retuor" ],
+			"ubus": {
+				"luci.retuor": [
+					"status",
+					"list_configs",
+					"read_custom",
+					"read_logs"
+				]
+			}
+		},
+		"write": {
+			"uci": [ "retuor" ],
+			"ubus": {
+				"luci.retuor": [
+					"dashboard_info",
+					"service_action",
+					"set_mode",
+					"switch_config",
+					"upload_config",
+					"delete_config",
+					"add_subscription",
+					"update_subscription",
+					"save_custom",
+					"reset_secret",
+					"clear_logs",
+					"update_core",
+					"update_cn_ip",
+					"migrate_openclash"
+				]
+			}
+		}
+	}
+}

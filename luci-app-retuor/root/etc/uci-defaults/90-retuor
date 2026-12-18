@@ -1,0 +1,23 @@
+#!/bin/sh
+# First-install initialization for luci-app-retuor
+
+mkdir -p /etc/retuor/config /etc/retuor/core /etc/retuor/custom /tmp/retuor
+
+# Generate a secure random controller secret if not set yet
+SECRET="$(uci -q get retuor.main.controller_secret 2>/dev/null || true)"
+if [ -z "$SECRET" ]; then
+	if command -v openssl >/dev/null 2>&1; then
+		SECRET="$(openssl rand -hex 16 2>/dev/null || true)"
+	fi
+	[ -n "$SECRET" ] || SECRET="$(tr -dc 'a-f0-9' </dev/urandom 2>/dev/null | head -c 32)"
+	if [ -n "$SECRET" ]; then
+		uci -q set "retuor.main.controller_secret=$SECRET"
+		uci -q commit retuor
+	fi
+fi
+
+# Refresh LuCI menu/RPC caches cleanly
+rm -rf /tmp/luci-indexcache /tmp/luci-indexcache.* /tmp/luci-modulecache 2>/dev/null || true
+[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1 || true
+
+exit 0

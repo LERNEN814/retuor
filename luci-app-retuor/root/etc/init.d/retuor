@@ -1,0 +1,264 @@
+#!/bin/sh /etc/rc.common
+# procd service script for luci-app-retuor (iStoreOS / OpenWrt 24.10)
+
+START=99
+STOP=10
+USE_PROCD=1
+
+CORE_BIN="/etc/retuor/core/mihomo"
+CONFIG_DIR="/etc/retuor/config"
+RUNTIME_DIR="/tmp/retuor"
+RUNTIME_CFG="$RUNTIME_DIR/config.yaml"
+GEN_FILE="$RUNTIME_DIR/gen"
+WAIT_PID_FILE="$RUNTIME_DIR/fw_wait.pid"
+YAML_MERGE="/usr/share/retuor/yaml_merge.lua"
+FW_SCRIPT="/usr/share/retuor/fw.sh"
+COMMON_SH="/usr/share/retuor/common.sh"
+TUN_DEV="retuor0"
+
+# shellcheck source=luci-app-retuor/root/usr/share/retuor/common.sh
+[ -r "$COMMON_SH" ] && . "$COMMON_SH"
+
+extra_command "reload_fw" "Validate and atomically reload nftables rules without restarting Mihomo"
+
+log_msg() {
+	if command -v retuor_log >/dev/null 2>&1; then
+		retuor_log "init" "$1"
+	else
+		printf '%s [init] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> /tmp/retuor.log
+	fi
+}
+
+cancel_fw_waiter() {
+	mkdir -p "$RUNTIME_DIR"
+	# Invalidate any in-flight generation immediately
+	printf 'stopped-%s-%s\n' "$(date +%s)" "$$" > "$GEN_FILE"
+	if [ -f "$WAIT_PID_FILE" ]; then
+		local wpid
+		wpid="$(cat "$WAIT_PID_FILE" 2>/dev/null || true)"
+		rm -f "$WAIT_PID_FILE"
+		case "$wpid" in
+			''|*[!0-9]*) ;;
+			*) kill "$wpid" 2>/dev/null || true ;;
+		esac
+	fi
+}
+
+ensure_secret() {
+	local secret ilink_sync
+	secret="$(uci -q get retuor.main.controller_secret 2>/dev/null || true)"
+	if [ -z "$secret" ]; then
+		if command -v openssl >/dev/null 2>&1; then
+			secret="$(openssl rand -hex 16 2>/dev/null || true)"
+		fi
+		[ -n "$secret" ] || secret="$(tr -dc 'a-f0-9' </dev/urandom 2>/dev/null | head -c 32)"
+		if [ -n "$secret" ]; then
+			uci -q set "retuor.main.controller_secret=$secret"
+			uci -q commit retuor
+		fi
+	fi
+
+	ilink_sync="$(uci -q get retuor.main.ilink_sync_secret 2>/dev/null || echo 1)"
+	if [ "$ilink_sync" = "1" ] && [ -d /etc/ilink ] && [ -n "$secret" ]; then
+		printf '%s\n' "$secret" > /etc/ilink/clash_secret
+		if grep -q '^ilink:' /etc/group 2>/dev/null; then
+			chown root:ilink /etc/ilink/clash_secret 2>/dev/null || true
+		fi
+		chmod 0640 /etc/ilink/clash_secret 2>/dev/null || true
+	fi
+}
+
+sync_cron() {
+	local enabled cron_expr
+	enabled="$(uci -q get retuor.main.sub_auto_update 2>/dev/null || echo 0)"
+	cron_expr="$(uci -q get retuor.main.sub_update_cron 2>/dev/null || echo '0 4 * * *')"
+	local cron_file="/etc/crontabs/root"
+	mkdir -p /etc/crontabs
+	[ -f "$cron_file" ] || { touch "$cron_file"; chmod 0600 "$cron_file"; }
+
+	local tmp="/etc/crontabs/.retuor-cron.$$"
+	grep -v '# retuor-sub-update' "$cron_file" > "$tmp" 2>/dev/null || true
+
+	if [ "$enabled" = "1" ]; then
+		if retuor_valid_cron "$cron_expr"; then
+			# Normalize whitespace cleanly to exactly 5 fields before writing
+			local f1 f2 f3 f4 f5
+			# shellcheck disable=SC2086
+			set -- $cron_expr
+			f1="$1"; f2="$2"; f3="$3"; f4="$4"; f5="$5"
+			printf '%s %s %s %s %s /usr/share/retuor/updater.sh update-all-subs >/dev/null 2>&1 # retuor-sub-update\n' \
+				"$f1" "$f2" "$f3" "$f4" "$f5" >> "$tmp"
+		else
+			log_msg "ERROR: Rejected invalid sub_update_cron expression; cron entry not installed."
+		fi
+	fi
+
+	chmod 0600 "$tmp"
+	if ! cmp -s "$tmp" "$cron_file" 2>/dev/null; then
+		mv -f "$tmp" "$cron_file"
+		[ -x /etc/init.d/cron ] && /etc/init.d/cron reload >/dev/null 2>&1 || true
+	else
+		rm -f "$tmp"
+	fi
+}
+
+resolve_active_config() {
+	local name
+	name="$(uci -q get retuor.main.config_file 2>/dev/null || true)"
+	name="$(basename "$name" 2>/dev/null || true)"
+	if [ -n "$name" ] && [ -f "$CONFIG_DIR/$name" ]; then
+		printf '%s' "$CONFIG_DIR/$name"
+		return 0
+	fi
+	local f
+	for f in "$CONFIG_DIR"/*.yaml "$CONFIG_DIR"/*.yml; do
+		if [ -f "$f" ]; then
+			name="$(basename "$f")"
+			uci -q set "retuor.main.config_file=$name"
+			uci -q commit retuor
+			printf '%s' "$f"
+			return 0
+		fi
+	done
+	return 1
+}
+
+gen_still_valid() {
+	local expected="$1"
+	local cur
+	cur="$(cat "$GEN_FILE" 2>/dev/null || true)"
+	[ "$cur" = "$expected" ] || return 1
+	[ "$(uci -q get retuor.main.enabled 2>/dev/null || echo 0)" = "1" ] || return 1
+	return 0
+}
+
+wait_ready_for_gen() {
+	local proxy_mode="$1"
+	local my_gen="$2"
+	local i=0
+	if [ "$proxy_mode" = "tproxy" ]; then
+		local port
+		port="$(uci -q get retuor.main.tproxy_port 2>/dev/null || echo 7895)"
+		while [ "$i" -lt 30 ]; do
+			gen_still_valid "$my_gen" || return 2
+			if pgrep -f "$CORE_BIN" >/dev/null 2>&1 && \
+			   (ss -lnt 2>/dev/null | grep -q ":${port} " || netstat -lnt 2>/dev/null | grep -q ":${port} "); then
+				return 0
+			fi
+			i=$((i + 1))
+			sleep 1
+		done
+	else
+		while [ "$i" -lt 30 ]; do
+			gen_still_valid "$my_gen" || return 2
+			if pgrep -f "$CORE_BIN" >/dev/null 2>&1 && ip link show "$TUN_DEV" >/dev/null 2>&1; then
+				ip link set dev "$TUN_DEV" up 2>/dev/null || true
+				return 0
+			fi
+			i=$((i + 1))
+			sleep 1
+		done
+	fi
+	return 1
+}
+
+start_service() {
+	local enabled
+	enabled="$(uci -q get retuor.main.enabled 2>/dev/null || echo 0)"
+	if [ "$enabled" != "1" ]; then
+		cancel_fw_waiter
+		log_msg "Service disabled in UCI; skipping start."
+		return 0
+	fi
+
+	if [ ! -x "$CORE_BIN" ]; then
+		log_msg "ERROR: Mihomo core not found at $CORE_BIN. Install via Settings -> Core Update or Migrate."
+		return 1
+	fi
+
+	local src_cfg
+	if ! src_cfg="$(resolve_active_config)"; then
+		log_msg "ERROR: No YAML config found in $CONFIG_DIR."
+		return 1
+	fi
+
+	mkdir -p "$RUNTIME_DIR"
+	chmod 0700 "$RUNTIME_DIR"
+	ensure_secret
+	sync_cron
+
+	# Merge & validate candidate into temp file BEFORE mutating live RUNTIME_CFG
+	local cand_cfg="$RUNTIME_DIR/config.yaml.cand.$$"
+	log_msg "Merging config $(basename "$src_cfg") -> candidate"
+	if ! /usr/bin/lua "$YAML_MERGE" "$src_cfg" "$cand_cfg" 2>"$RUNTIME_DIR/merge.err"; then
+		log_msg "ERROR: yaml_merge.lua failed: $(head -n 3 "$RUNTIME_DIR/merge.err" | tr '\n' ' ')"
+		rm -f "$cand_cfg" "$RUNTIME_DIR/merge.err"
+		return 1
+	fi
+	rm -f "$RUNTIME_DIR/merge.err"
+	chmod 0600 "$cand_cfg"
+
+	# Preflight validation BEFORE touching live config, procd, or nftables
+	if ! SAFE_PATHS="/usr/share/retuor/ui" "$CORE_BIN" -t -d /etc/retuor -f "$cand_cfg" >"$RUNTIME_DIR/check.err" 2>&1; then
+		log_msg "ERROR: Mihomo config validation (-t) failed: $(tail -n 3 "$RUNTIME_DIR/check.err" | tr '\n' ' ')"
+		rm -f "$cand_cfg" "$RUNTIME_DIR/check.err"
+		return 1
+	fi
+	rm -f "$RUNTIME_DIR/check.err"
+
+	# Candidate validated -> cancel any stale waiter and commit atomically
+	cancel_fw_waiter
+	mv -f "$cand_cfg" "$RUNTIME_CFG"
+	chmod 0600 "$RUNTIME_CFG"
+
+	local my_gen
+	my_gen="gen-$(date +%s)-$$"
+	printf '%s\n' "$my_gen" > "$GEN_FILE"
+
+	procd_open_instance "mihomo"
+	procd_set_param command "$CORE_BIN" -d /etc/retuor -f "$RUNTIME_CFG"
+	procd_set_param env SAFE_PATHS="/usr/share/retuor/ui"
+	procd_set_param respawn 3600 5 5
+	procd_set_param limits nofile="65535 65535"
+	procd_set_param file "$RUNTIME_CFG"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	local proxy_mode
+	proxy_mode="$(uci -q get retuor.main.proxy_mode 2>/dev/null || echo fake-ip-tun)"
+	# Cancelable generation-guarded async firewall activator:
+	# NEVER installs rules on cancellation or timeout!
+	(
+		wait_ready_for_gen "$proxy_mode" "$my_gen"
+		rc=$?
+		if [ "$rc" -eq 0 ] && gen_still_valid "$my_gen" && pgrep -f "$CORE_BIN" >/dev/null 2>&1; then
+			"$FW_SCRIPT" apply || log_msg "ERROR: fw.sh apply failed for $my_gen"
+		elif [ "$rc" -eq 2 ]; then
+			log_msg "Canceled stale firewall activator ($my_gen)."
+		else
+			log_msg "ERROR: Timed out waiting for Mihomo ($proxy_mode); refusing to install intercept rules."
+		fi
+		rm -f "$WAIT_PID_FILE"
+	) >/dev/null 2>&1 &
+	printf '%s\n' "$!" > "$WAIT_PID_FILE"
+}
+
+stop_service() {
+	cancel_fw_waiter
+	"$FW_SCRIPT" stop
+	log_msg "Stopped retuor and removed table inet retuor."
+}
+
+reload_fw() {
+	local enabled
+	enabled="$(uci -q get retuor.main.enabled 2>/dev/null || echo 0)"
+	if [ "$enabled" = "1" ] && pgrep -f "$CORE_BIN" >/dev/null 2>&1; then
+		"$FW_SCRIPT" reload_wan
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger "retuor"
+	procd_add_interface_trigger "interface.*.up" "wan" /etc/init.d/retuor reload_fw
+}

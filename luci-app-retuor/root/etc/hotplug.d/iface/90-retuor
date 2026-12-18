@@ -1,0 +1,10 @@
+#!/bin/sh
+# Event-driven WAN interface hotplug trigger (replaces 60s watchdog polling)
+
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+case "$INTERFACE" in
+	wan|wan6|wan_*)
+		[ -x /etc/init.d/retuor ] && /etc/init.d/retuor reload_fw >/dev/null 2>&1 &
+		;;
+esac
+exit 0

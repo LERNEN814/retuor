@@ -1,0 +1,195 @@
+/* Minimalist modern UI styling for luci-app-retuor */
+.retuor-wrap {
+	display: flex;
+	flex-direction: column;
+	gap: 16px;
+	max-width: 1120px;
+}
+
+.retuor-card {
+	background: var(--background-color-high, #fff);
+	border: 1px solid var(--border-color-medium, rgba(128, 128, 128, 0.22));
+	border-radius: 12px;
+	padding: 18px 20px;
+	box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+}
+
+.retuor-header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	margin-bottom: 14px;
+}
+
+.retuor-title-row {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+}
+
+.retuor-title {
+	margin: 0;
+	font-size: 1.15rem;
+	font-weight: 600;
+}
+
+.retuor-badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 3px 10px;
+	border-radius: 999px;
+	font-size: 0.78rem;
+	font-weight: 600;
+	line-height: 1.4;
+}
+
+.retuor-badge-ok {
+	background: rgba(16, 185, 129, 0.14);
+	color: #059669;
+}
+
+.retuor-badge-stop {
+	background: rgba(239, 68, 68, 0.14);
+	color: #dc2626;
+}
+
+.retuor-badge-info {
+	background: rgba(59, 130, 246, 0.14);
+	color: #2563eb;
+}
+
+.retuor-badge-muted {
+	background: rgba(128, 128, 128, 0.14);
+	color: inherit;
+	opacity: 0.85;
+}
+
+.retuor-stats {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+	gap: 10px;
+	margin-bottom: 16px;
+}
+
+.retuor-stat {
+	padding: 10px 12px;
+	border-radius: 8px;
+	background: var(--background-color-low, rgba(128, 128, 128, 0.06));
+	border: 1px solid var(--border-color-low, rgba(128, 128, 128, 0.12));
+}
+
+.retuor-stat-label {
+	font-size: 0.75rem;
+	opacity: 0.72;
+	margin-bottom: 4px;
+}
+
+.retuor-stat-val {
+	font-size: 0.96rem;
+	font-weight: 600;
+	word-break: break-all;
+}
+
+.retuor-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+
+.retuor-spacer {
+	flex: 1 1 auto;
+}
+
+.retuor-mode-group {
+	display: inline-flex;
+	border-radius: 8px;
+	overflow: hidden;
+	border: 1px solid var(--border-color-medium, rgba(128, 128, 128, 0.28));
+}
+
+.retuor-mode-btn {
+	border: none !important;
+	border-radius: 0 !important;
+	margin: 0 !important;
+	padding: 5px 12px !important;
+	font-size: 0.84rem !important;
+	background: transparent !important;
+	color: inherit !important;
+	cursor: pointer;
+}
+
+.retuor-mode-btn.active {
+	background: #2563eb !important;
+	color: #fff !important;
+	font-weight: 600;
+}
+
+.retuor-banner {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 12px 14px;
+	border-radius: 10px;
+	background: rgba(59, 130, 246, 0.1);
+	border: 1px solid rgba(59, 130, 246, 0.28);
+}
+
+.retuor-log-box {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-size: 0.78rem;
+	line-height: 1.5;
+	background: var(--background-color-low, #111827);
+	color: var(--text-color-high, #e5e7eb);
+	border: 1px solid var(--border-color-medium, rgba(128, 128, 128, 0.2));
+	border-radius: 8px;
+	padding: 12px;
+	max-height: 280px;
+	overflow-y: auto;
+	white-space: pre-wrap;
+	word-break: break-word;
+	margin: 0;
+}
+
+.retuor-table {
+	width: 100%;
+	border-collapse: collapse;
+}
+
+.retuor-table th,
+.retuor-table td {
+	padding: 9px 10px;
+	border-bottom: 1px solid var(--border-color-low, rgba(128, 128, 128, 0.15));
+	text-align: left;
+	vertical-align: middle;
+}
+
+.retuor-table tr:last-child td {
+	border-bottom: none;
+}
+
+.retuor-muted {
+	opacity: 0.68;
+	font-size: 0.85rem;
+}
+
+.retuor-modal-field {
+	margin-bottom: 12px;
+}
+
+.retuor-modal-field label {
+	display: block;
+	font-weight: 600;
+	margin-bottom: 4px;
+}
+
+.retuor-modal-field input[type="text"],
+.retuor-modal-field input[type="url"] {
+	width: 100%;
+	box-sizing: border-box;
+}

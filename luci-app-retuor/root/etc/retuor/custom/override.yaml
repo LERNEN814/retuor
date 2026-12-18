@@ -1,0 +1,10 @@
+# Retuor 高级顶层 YAML 覆写片段（启用「高级 YAML 覆写」后按顶层键合并进运行时配置）
+# 示例：
+# sniffer:
+#   enable: true
+#   parse-pure-ip: true
+#   sniff:
+#     HTTP:
+#       ports: [80, 8080-8880]
+#     TLS:
+#       ports: [443, 8443]

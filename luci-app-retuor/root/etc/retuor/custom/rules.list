@@ -1,0 +1,6 @@
+# Retuor 前置自定义分流规则（优先级高于订阅自带规则）
+# 每行一条 Clash/Mihomo 规则，例如：
+# - DOMAIN-SUFFIX,example.com,DIRECT
+# - IP-CIDR,1.2.3.4/32,DIRECT,no-resolve
+# 注：如启用 iLink 联动，请勿删除 # ILINK-MANAGED-BEGIN / END 标记
+rules:

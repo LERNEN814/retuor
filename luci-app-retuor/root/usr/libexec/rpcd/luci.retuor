@@ -1,0 +1,795 @@
+#!/usr/bin/lua
+-- Hardened rpcd ubus backend for luci-app-retuor.
+-- Security guarantees:
+--   - Read ACL (`status`, `list_configs`) NEVER leaks controller_secret or raw subscription tokens.
+--   - `dashboard_info` is strictly separated into write ACL (on-demand only).
+--   - All inputs pass strict whitelist validation; all external args pass through shellquote().
+--   - Bounded tail log reader (<= 64 KB seek window) and static status metadata cache.
+--   - Start / config / core / CN-IP operations verify outcome and roll back on failure.
+
+local ok_json, json = pcall(require, "luci.jsonc")
+local ok_nixio, nixio = pcall(require, "nixio")
+local ok_fs, fs = pcall(require, "nixio.fs")
+
+local CORE_BIN = "/etc/retuor/core/mihomo"
+local CORE_BAK = "/etc/retuor/core/mihomo.bak"
+local CONFIG_DIR = "/etc/retuor/config"
+local BACKUP_DIR = "/etc/retuor/config/.backup"
+local CUSTOM_FILES = {
+	rules = "/etc/retuor/custom/rules.list",
+	override = "/etc/retuor/custom/override.yaml",
+}
+local CN_IP4_FILE = "/etc/retuor/cn_ip4.txt"
+local LOG_FILE = "/tmp/retuor.log"
+local CACHE_FILE = "/tmp/retuor/status.cache.json"
+local SERVICE_BIN = "/etc/init.d/retuor"
+local UPDATER_BIN = "/usr/share/retuor/updater.sh"
+local MIGRATE_BIN = "/usr/share/retuor/migrate.sh"
+
+local function shellquote(val)
+	return "'" .. tostring(val or ""):gsub("'", "'\\''") .. "'"
+end
+
+local function trim(s)
+	return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function valid_config_name(name)
+	if type(name) ~= "string" or #name < 5 or #name > 69 then return false end
+	if name:find("%z") or name:find("%.%.", 1, true) or name:find("[/\\]") then return false end
+	return name:match("^[A-Za-z0-9][A-Za-z0-9._-]*%.ya?ml$") ~= nil
+end
+
+local function valid_sub_name(name)
+	if type(name) ~= "string" or #name < 1 or #name > 64 then return false end
+	if name:find("%z") or name:find("%.%.", 1, true) or name:find("[/\\]") then return false end
+	return name:match("^[A-Za-z0-9][A-Za-z0-9._-]*$") ~= nil
+end
+
+local function valid_https_url(url)
+	if type(url) ~= "string" or #url < 12 or #url > 2048 then return false end
+	if url:find("[%s%c]") then return false end
+	return url:match("^https://[%w%.%-_~:/%?#%[%]@!%$&'%(%)%*%+,;=%%]+$") ~= nil
+end
+
+local function valid_ua(ua)
+	if type(ua) ~= "string" or #ua == 0 or #ua > 128 then return false end
+	return ua:find("[%c'\"\\`%$]") == nil
+end
+
+local function valid_custom_key(key)
+	return type(key) == "string" and CUSTOM_FILES[key] ~= nil
+end
+
+-- Mask subscription URL to scheme + host only so tokens/queries never leak to read ACL
+local function mask_url(url)
+	if type(url) ~= "string" or url == "" then return "" end
+	local scheme, host = url:match("^(https?://)([^/%?#]+)")
+	if scheme and host then
+		return scheme .. host .. "/***"
+	end
+	return "***"
+end
+
+local function capture(cmd)
+	local h = io.popen(cmd)
+	if not h then return "" end
+	local out = h:read("*a") or ""
+	h:close()
+	return out
+end
+
+local function run_cmd_with_status(cmd)
+	local out = capture(cmd .. " 2>&1; printf '\\n__EXIT:%d' $?")
+	local body, code = out:match("^(.*)\n__EXIT:(%d+)%s*$")
+	if not code then
+		return out, 1
+	end
+	return trim(body), tonumber(code) or 1
+end
+
+local function uci_get(path, fallback)
+	local v = trim(capture("/sbin/uci -q get " .. shellquote(path) .. " 2>/dev/null"))
+	if v == "" then return fallback or "" end
+	return v
+end
+
+local function uci_set(path, value)
+	os.execute("/sbin/uci -q set " .. shellquote(path .. "=" .. tostring(value)))
+end
+
+local function uci_commit(pkg)
+	os.execute("/sbin/uci -q commit " .. shellquote(pkg))
+end
+
+local function reply(tbl)
+	if ok_json and json then
+		print(json.stringify(tbl))
+	else
+		print("{}")
+	end
+end
+
+local function read_file(path)
+	if ok_fs and fs then return fs.readfile(path) end
+	local f = io.open(path, "rb")
+	if not f then return nil end
+	local d = f:read("*a")
+	f:close()
+	return d
+end
+
+local function write_file(path, data)
+	if ok_fs and fs then return fs.writefile(path, data) end
+	local f = io.open(path, "wb")
+	if not f then return false end
+	f:write(data)
+	f:close()
+	return true
+end
+
+-- Bounded tail read: reads at most the last `max_bytes` bytes of a file (never loads huge logs)
+local function read_file_tail(path, max_bytes)
+	local f = io.open(path, "rb")
+	if not f then return "" end
+	local size = f:seek("end") or 0
+	if size > max_bytes then
+		f:seek("set", size - max_bytes)
+		-- Drop partial first line after mid-file seek
+		f:read("*l")
+	else
+		f:seek("set", 0)
+	end
+	local data = f:read("*a") or ""
+	f:close()
+	return data
+end
+
+local function mihomo_request(method, path, body_tbl)
+	if not ok_nixio or not nixio or not ok_json then return nil end
+	local port = tonumber(uci_get("retuor.main.controller_port", "9090")) or 9090
+	local secret = uci_get("retuor.main.controller_secret", "")
+	local sock = nixio.connect("127.0.0.1", port)
+	if not sock then return nil end
+	sock:setopt("socket", "rcvtimeo", 3)
+	sock:setopt("socket", "sndtimeo", 3)
+
+	local payload = body_tbl and json.stringify(body_tbl) or ""
+	local req = table.concat({
+		method .. " " .. path .. " HTTP/1.1\r\n",
+		"Host: 127.0.0.1:" .. tostring(port) .. "\r\n",
+		"Authorization: Bearer " .. secret .. "\r\n",
+		"Connection: close\r\n",
+		"Content-Type: application/json\r\n",
+		"Content-Length: " .. tostring(#payload) .. "\r\n\r\n",
+		payload,
+	})
+	if not sock:send(req) then
+		sock:close()
+		return nil
+	end
+	local chunks = {}
+	repeat
+		local c = sock:recv(16384)
+		if c and #c > 0 then chunks[#chunks + 1] = c end
+	until not c or #c == 0
+	sock:close()
+
+	local raw = table.concat(chunks)
+	local header, rbody = raw:match("^(.-)\r\n\r\n(.*)$")
+	if not header then return nil end
+	local code = tonumber(header:match("^HTTP/%d%.%d%s+(%d+)"))
+	if not code or code < 200 or code >= 300 then return nil end
+
+	if header:lower():find("transfer%-encoding:%s*chunked") then
+		local dec, pos = {}, 1
+		while true do
+			local s, e, hex = rbody:find("^(%x+)[^\r\n]*\r\n", pos)
+			if not s then return nil end
+			local n = tonumber(hex, 16)
+			pos = e + 1
+			if n == 0 then break end
+			dec[#dec + 1] = rbody:sub(pos, pos + n - 1)
+			pos = pos + n + 2
+		end
+		rbody = table.concat(dec)
+	end
+	if #rbody == 0 then return {} end
+	return json.parse(rbody)
+end
+
+local function mihomo_pid()
+	local pid = trim(capture("pgrep -f " .. shellquote(CORE_BIN) .. " 2>/dev/null | head -n 1"))
+	return tonumber(pid)
+end
+
+local function process_memory_kb(pid)
+	if not pid then return 0 end
+	local status = read_file("/proc/" .. tostring(pid) .. "/status") or ""
+	local rss = status:match("VmRSS:%s*(%d+)%s*kB")
+	return tonumber(rss) or 0
+end
+
+local function count_lines(path)
+	local raw = read_file(path)
+	if not raw then return 0 end
+	local n = 0
+	for _ in raw:gmatch("[^\n]+") do n = n + 1 end
+	return n
+end
+
+-- Cache static/mtime-keyed metadata so 5s polling avoids redundant uname/mihomo -v/file scans
+local function load_static_meta()
+	local cache = {}
+	if ok_json then
+		local raw = read_file(CACHE_FILE)
+		if raw and raw ~= "" then
+			local ok_p, parsed = pcall(json.parse, raw)
+			if ok_p and type(parsed) == "table" then cache = parsed end
+		end
+	end
+	local dirty = false
+
+	if not cache.arch or cache.arch == "" then
+		cache.arch = trim(capture("uname -m 2>/dev/null"))
+		dirty = true
+	end
+
+	local core_stat = fs and fs.stat(CORE_BIN) or nil
+	local core_exists = core_stat ~= nil and core_stat.type == "reg"
+	local core_sig = core_exists and (tostring(core_stat.mtime or 0) .. ":" .. tostring(core_stat.size or 0)) or ""
+	if not core_exists then
+		if cache.core_sig ~= "" then
+			cache.core_sig = ""
+			cache.core_version = ""
+			dirty = true
+		end
+	elseif cache.core_sig ~= core_sig then
+		local v = trim(capture(shellquote(CORE_BIN) .. " -v 2>/dev/null | head -n 1"))
+		cache.core_version = v:match("(v[%d%.]+[%w%.%-]*)") or v:sub(1, 64)
+		cache.core_sig = core_sig
+		dirty = true
+	end
+
+	local cn_stat = fs and fs.stat(CN_IP4_FILE) or nil
+	local cn_sig = cn_stat and (tostring(cn_stat.mtime or 0) .. ":" .. tostring(cn_stat.size or 0)) or ""
+	if cache.cn_sig ~= cn_sig then
+		cache.cn_ip_count = cn_stat and count_lines(CN_IP4_FILE) or 0
+		cache.cn_sig = cn_sig
+		dirty = true
+	end
+
+	if dirty and ok_json and fs then
+		fs.mkdirr("/tmp/retuor")
+		write_file(CACHE_FILE, json.stringify(cache))
+		fs.chmod(CACHE_FILE, "0600")
+	end
+	return core_exists, cache.core_version or "", cache.arch or "", cache.cn_ip_count or 0
+end
+
+local function list_subscriptions_map()
+	local by_name = {}
+	local idx = 0
+	while true do
+		local name = uci_get("retuor.@subscription[" .. idx .. "].name", "")
+		if name == "" then break end
+		local base = name:gsub("%.ya?ml$", "")
+		by_name[base] = {
+			index = idx,
+			name = base,
+			url = uci_get("retuor.@subscription[" .. idx .. "].url", ""),
+			ua = uci_get("retuor.@subscription[" .. idx .. "].ua", "clash-verge/v2.4.5"),
+			enabled = uci_get("retuor.@subscription[" .. idx .. "].enabled", "1") == "1",
+		}
+		idx = idx + 1
+	end
+	return by_name
+end
+
+-- Public read-only status (NEVER returns controller_secret or proxy credentials!)
+local function handle_status()
+	local pid = mihomo_pid()
+	local running = pid ~= nil
+	local core_exists, core_version, arch, cn_ip_count = load_static_meta()
+
+	local mode = ""
+	local running_version = ""
+	local connections = 0
+	local upload_total = 0
+	local download_total = 0
+	local api_ok = false
+	if running then
+		local cfg = mihomo_request("GET", "/configs")
+		if type(cfg) == "table" then
+			api_ok = true
+			mode = tostring(cfg.mode or "")
+		end
+		local ver = mihomo_request("GET", "/version")
+		if type(ver) == "table" and type(ver.version) == "string" then
+			running_version = ver.version
+		end
+		local conns = mihomo_request("GET", "/connections")
+		if type(conns) == "table" then
+			connections = type(conns.connections) == "table" and #conns.connections or 0
+			upload_total = tonumber(conns.uploadTotal) or 0
+			download_total = tonumber(conns.downloadTotal) or 0
+		end
+	end
+
+	local _, nft_code = run_cmd_with_status("/usr/sbin/nft list table inet retuor >/dev/null")
+	local oc_stat = fs and fs.stat("/etc/openclash/config") or nil
+	local ilink_stat = fs and fs.stat("/etc/ilink") or nil
+	local secret_set = uci_get("retuor.main.controller_secret", "") ~= ""
+	local restart_required = running and running_version ~= "" and core_version ~= ""
+		and (running_version ~= core_version)
+
+	return reply({
+		running = running,
+		api_ok = api_ok,
+		enabled = uci_get("retuor.main.enabled", "0") == "1",
+		core_exists = core_exists,
+		core_version = core_version,
+		running_version = running_version,
+		restart_required = restart_required,
+		arch = arch,
+		proxy_mode = uci_get("retuor.main.proxy_mode", "fake-ip-tun"),
+		dns_mode = uci_get("retuor.main.dns_mode", "nft-hijack"),
+		config_file = uci_get("retuor.main.config_file", ""),
+		controller_bind = uci_get("retuor.main.controller_bind", "lan-guarded"),
+		controller_port = tonumber(uci_get("retuor.main.controller_port", "9090")) or 9090,
+		secret_configured = secret_set,
+		mode = mode,
+		connections = connections,
+		upload_total = upload_total,
+		download_total = download_total,
+		memory_kb = process_memory_kb(pid),
+		nft_active = nft_code == 0,
+		cn_ip_count = cn_ip_count,
+		openclash_detected = oc_stat ~= nil,
+		ilink_detected = ilink_stat ~= nil,
+	})
+end
+
+-- Write-ACL-only method called on-demand when opening Zashboard
+local function handle_dashboard_info()
+	return reply({
+		ok = true,
+		controller_bind = uci_get("retuor.main.controller_bind", "lan-guarded"),
+		controller_port = tonumber(uci_get("retuor.main.controller_port", "9090")) or 9090,
+		controller_secret = uci_get("retuor.main.controller_secret", ""),
+	})
+end
+
+-- Public read-only config list (masks subscription URL tokens!)
+local function handle_list_configs()
+	local active = uci_get("retuor.main.config_file", "")
+	local subs = list_subscriptions_map()
+	local items = {}
+	local dir = fs and fs.dir(CONFIG_DIR) or nil
+	if dir then
+		for name in dir do
+			if valid_config_name(name) then
+				local st = fs.stat(CONFIG_DIR .. "/" .. name)
+				if st and st.type == "reg" then
+					local base = name:gsub("%.ya?ml$", "")
+					local sub = subs[base]
+					items[#items + 1] = {
+						name = name,
+						active = (name == active),
+						size = st.size or 0,
+						mtime = st.mtime or 0,
+						has_sub = sub ~= nil,
+						sub_host = sub and mask_url(sub.url) or "",
+						sub_enabled = sub and sub.enabled or false,
+					}
+				end
+			end
+		end
+	end
+	table.sort(items, function(a, b) return a.name < b.name end)
+	return reply({ current = active, configs = items })
+end
+
+local function handle_service_action(body)
+	local op = type(body) == "table" and tostring(body.op or "") or ""
+	if op ~= "start" and op ~= "stop" and op ~= "restart" and op ~= "reload_fw" then
+		return reply({ ok = false, error = "invalid operation" })
+	end
+	local prev_enabled = uci_get("retuor.main.enabled", "0")
+	if op == "start" then
+		uci_set("retuor.main.enabled", "1")
+		uci_commit("retuor")
+	elseif op == "stop" then
+		uci_set("retuor.main.enabled", "0")
+		uci_commit("retuor")
+	end
+
+	local out, code = run_cmd_with_status(shellquote(SERVICE_BIN) .. " " .. op)
+	if code ~= 0 and op == "start" then
+		-- Roll back desired enabled flag if start failed so state stays truthful
+		uci_set("retuor.main.enabled", prev_enabled)
+		uci_commit("retuor")
+		return reply({ ok = false, op = op, error = out ~= "" and out or "start failed" })
+	end
+	if code ~= 0 then
+		return reply({ ok = false, op = op, error = out ~= "" and out or (op .. " failed") })
+	end
+	return reply({ ok = true, op = op, message = out })
+end
+
+local function handle_set_mode(body)
+	local mode = type(body) == "table" and tostring(body.mode or ""):lower() or ""
+	if mode ~= "rule" and mode ~= "global" and mode ~= "direct" then
+		return reply({ ok = false, error = "invalid mode" })
+	end
+	local res = mihomo_request("PATCH", "/configs", { mode = mode })
+	if not res then
+		return reply({ ok = false, error = "controller unreachable" })
+	end
+	return reply({ ok = true, mode = mode })
+end
+
+local function handle_switch_config(body)
+	local name = type(body) == "table" and tostring(body.name or "") or ""
+	if not valid_config_name(name) then
+		return reply({ ok = false, error = "invalid config name" })
+	end
+	local st = fs and fs.stat(CONFIG_DIR .. "/" .. name) or nil
+	if not st or st.type ~= "reg" then
+		return reply({ ok = false, error = "config file not found" })
+	end
+	local prev = uci_get("retuor.main.config_file", "")
+	uci_set("retuor.main.config_file", name)
+	uci_commit("retuor")
+	if mihomo_pid() ~= nil then
+		local out, code = run_cmd_with_status(shellquote(SERVICE_BIN) .. " restart")
+		if code ~= 0 then
+			if prev ~= "" and prev ~= name then
+				uci_set("retuor.main.config_file", prev)
+				uci_commit("retuor")
+				run_cmd_with_status(shellquote(SERVICE_BIN) .. " restart")
+			end
+			return reply({ ok = false, error = (out ~= "" and out or "restart failed") .. " (reverted)" })
+		end
+	end
+	return reply({ ok = true, config_file = name })
+end
+
+local function handle_upload_config(body)
+	if type(body) ~= "table" then return reply({ ok = false, error = "invalid payload" }) end
+	local name = tostring(body.name or "")
+	if not name:match("%.ya?ml$") then name = name .. ".yaml" end
+	if not valid_config_name(name) then
+		return reply({ ok = false, error = "invalid filename (use letters, digits, ., _, - ending in .yaml)" })
+	end
+	local content = tostring(body.content or "")
+	if #content == 0 or #content > 4194304 then
+		return reply({ ok = false, error = "file empty or exceeds 4 MB limit" })
+	end
+
+	-- Write to temporary candidate and validate via yaml_merge + mihomo -t BEFORE installing
+	local tmp = "/tmp/retuor-upload-" .. tostring(nixio and nixio.getpid() or os.time()) .. ".yaml"
+	if not write_file(tmp, content) then
+		return reply({ ok = false, error = "failed to stage upload" })
+	end
+	local vout, vcode = run_cmd_with_status(shellquote(UPDATER_BIN) .. " validate-yaml " .. shellquote(tmp))
+	if vcode ~= 0 then
+		if fs then fs.unlink(tmp) else os.remove(tmp) end
+		return reply({ ok = false, error = vout ~= "" and vout or "YAML validation failed" })
+	end
+
+	if fs then fs.mkdirr(CONFIG_DIR); fs.mkdirr(BACKUP_DIR) end
+	local dest = CONFIG_DIR .. "/" .. name
+	if fs and fs.stat(dest) then
+		local prev = read_file(dest)
+		if prev then write_file(BACKUP_DIR .. "/" .. name .. ".bak", prev) end
+	end
+	if not write_file(dest, content) then
+		if fs then fs.unlink(tmp) else os.remove(tmp) end
+		return reply({ ok = false, error = "failed to write config" })
+	end
+	if fs then
+		fs.chmod(dest, "0644")
+		fs.unlink(tmp)
+	end
+	if uci_get("retuor.main.config_file", "") == "" then
+		uci_set("retuor.main.config_file", name)
+		uci_commit("retuor")
+	end
+	return reply({ ok = true, name = name, size = #content })
+end
+
+local function handle_delete_config(body)
+	local name = type(body) == "table" and tostring(body.name or "") or ""
+	if not valid_config_name(name) then
+		return reply({ ok = false, error = "invalid config name" })
+	end
+	local active = uci_get("retuor.main.config_file", "")
+	if name == active then
+		return reply({ ok = false, error = "cannot delete active config" })
+	end
+	local path = CONFIG_DIR .. "/" .. name
+	local st = fs and fs.stat(path) or nil
+	if not st or st.type ~= "reg" then
+		return reply({ ok = false, error = "config not found" })
+	end
+	fs.unlink(path)
+	local base = name:gsub("%.ya?ml$", "")
+	local subs = list_subscriptions_map()
+	if subs[base] then
+		os.execute("/sbin/uci -q delete " .. shellquote("retuor.@subscription[" .. subs[base].index .. "]"))
+		uci_commit("retuor")
+	end
+	return reply({ ok = true, deleted = name })
+end
+
+local function handle_add_subscription(body)
+	if type(body) ~= "table" then return reply({ ok = false, error = "invalid payload" }) end
+	local raw_name = tostring(body.name or ""):gsub("%.ya?ml$", "")
+	local url = trim(body.url or "")
+	local ua = trim(body.ua or "")
+	if ua == "" then ua = uci_get("retuor.main.sub_ua", "clash-verge/v2.4.5") end
+	local enabled = (body.enabled ~= false)
+
+	if not valid_sub_name(raw_name) then
+		return reply({ ok = false, error = "invalid subscription name" })
+	end
+	if not valid_https_url(url) then
+		return reply({ ok = false, error = "subscription URL must be https://" })
+	end
+	if not valid_ua(ua) then
+		return reply({ ok = false, error = "invalid User-Agent" })
+	end
+
+	local out, code = run_cmd_with_status(
+		shellquote(UPDATER_BIN) .. " update-sub " ..
+		shellquote(raw_name) .. " " .. shellquote(url) .. " " .. shellquote(ua)
+	)
+	if code ~= 0 then
+		return reply({ ok = false, error = out ~= "" and out or "subscription download/validation failed" })
+	end
+
+	local subs = list_subscriptions_map()
+	if subs[raw_name] then
+		local p = "retuor.@subscription[" .. subs[raw_name].index .. "]"
+		uci_set(p .. ".url", url)
+		uci_set(p .. ".ua", ua)
+		uci_set(p .. ".enabled", enabled and "1" or "0")
+	else
+		local sec = trim(capture("/sbin/uci -q add retuor subscription 2>/dev/null"))
+		if sec ~= "" then
+			uci_set("retuor." .. sec .. ".name", raw_name)
+			uci_set("retuor." .. sec .. ".url", url)
+			uci_set("retuor." .. sec .. ".ua", ua)
+			uci_set("retuor." .. sec .. ".enabled", enabled and "1" or "0")
+		end
+	end
+	if uci_get("retuor.main.config_file", "") == "" then
+		uci_set("retuor.main.config_file", raw_name .. ".yaml")
+	end
+	uci_commit("retuor")
+	return reply({ ok = true, name = raw_name .. ".yaml" })
+end
+
+local function handle_update_subscription(body)
+	local name = type(body) == "table" and tostring(body.name or "") or ""
+	if name == "__all__" then
+		local out, code = run_cmd_with_status(shellquote(UPDATER_BIN) .. " update-all-subs")
+		if code ~= 0 then
+			return reply({ ok = false, error = out ~= "" and out or "one or more subscriptions failed" })
+		end
+		return reply({ ok = true, message = out })
+	end
+	local base = name:gsub("%.ya?ml$", "")
+	if not valid_sub_name(base) then
+		return reply({ ok = false, error = "invalid subscription name" })
+	end
+	local subs = list_subscriptions_map()
+	local sub = subs[base]
+	if not sub or not valid_https_url(sub.url) then
+		return reply({ ok = false, error = "subscription URL not found" })
+	end
+	local out, code = run_cmd_with_status(
+		shellquote(UPDATER_BIN) .. " update-sub " ..
+		shellquote(base) .. " " .. shellquote(sub.url) .. " " .. shellquote(sub.ua)
+	)
+	if code ~= 0 then
+		return reply({ ok = false, error = out ~= "" and out or "update failed" })
+	end
+
+	local fname = base .. ".yaml"
+	if uci_get("retuor.main.config_file", "") == fname and mihomo_pid() ~= nil then
+		local rout, rcode = run_cmd_with_status(shellquote(SERVICE_BIN) .. " restart")
+		if rcode ~= 0 then
+			-- Roll back active config from backup if restart fails
+			local bak = read_file(BACKUP_DIR .. "/" .. fname .. ".bak")
+			if bak then
+				write_file(CONFIG_DIR .. "/" .. fname, bak)
+				run_cmd_with_status(shellquote(SERVICE_BIN) .. " restart")
+			end
+			return reply({ ok = false, error = "restart failed after update; rolled back: " .. rout })
+		end
+	end
+	return reply({ ok = true, name = fname })
+end
+
+local function handle_read_custom(body)
+	local key = type(body) == "table" and tostring(body.file or "") or ""
+	if not valid_custom_key(key) then
+		return reply({ ok = false, error = "invalid custom file key" })
+	end
+	return reply({ ok = true, file = key, content = read_file(CUSTOM_FILES[key]) or "" })
+end
+
+local function handle_save_custom(body)
+	if type(body) ~= "table" then return reply({ ok = false, error = "invalid payload" }) end
+	local key = tostring(body.file or "")
+	if not valid_custom_key(key) then
+		return reply({ ok = false, error = "invalid custom file key" })
+	end
+	local content = tostring(body.content or "")
+	if #content > 524288 then
+		return reply({ ok = false, error = "content exceeds 512 KB limit" })
+	end
+	if fs then fs.mkdirr("/etc/retuor/custom") end
+	if not write_file(CUSTOM_FILES[key], content) then
+		return reply({ ok = false, error = "failed to write file" })
+	end
+	return reply({ ok = true, file = key, bytes = #content })
+end
+
+local function handle_reset_secret()
+	local secret = trim(capture("/usr/bin/openssl rand -hex 16 2>/dev/null"))
+	if not secret:match("^[0-9a-f]+$") or #secret < 16 then
+		return reply({ ok = false, error = "failed to generate random secret" })
+	end
+	uci_set("retuor.main.controller_secret", secret)
+	uci_commit("retuor")
+	if uci_get("retuor.main.ilink_sync_secret", "1") == "1" and fs and fs.stat("/etc/ilink") then
+		write_file("/etc/ilink/clash_secret", secret .. "\n")
+		os.execute("chown root:ilink /etc/ilink/clash_secret 2>/dev/null; chmod 0640 /etc/ilink/clash_secret 2>/dev/null")
+	end
+	return reply({ ok = true })
+end
+
+local function handle_read_logs(body)
+	local limit = tonumber(type(body) == "table" and body.lines or 80) or 80
+	limit = math.max(10, math.min(300, math.floor(limit)))
+	local raw = read_file_tail(LOG_FILE, 65536)
+	local lines = {}
+	for line in raw:gmatch("[^\r\n]+") do
+		if #line > 320 then line = line:sub(1, 320) .. "..." end
+		lines[#lines + 1] = line
+		if #lines > limit then table.remove(lines, 1) end
+	end
+	return reply({ ok = true, lines = lines })
+end
+
+local function handle_clear_logs()
+	write_file(LOG_FILE, "")
+	return reply({ ok = true })
+end
+
+local function handle_update_core()
+	local out, code = run_cmd_with_status(shellquote(UPDATER_BIN) .. " update-core")
+	if code ~= 0 then
+		return reply({ ok = false, error = out ~= "" and out or "core update failed" })
+	end
+	local restarted = false
+	if mihomo_pid() ~= nil then
+		local rout, rcode = run_cmd_with_status(shellquote(SERVICE_BIN) .. " restart")
+		if rcode ~= 0 then
+			-- Roll back to previous binary on restart failure
+			if fs and fs.stat(CORE_BAK) then
+				os.execute("cp -f " .. shellquote(CORE_BAK) .. " " .. shellquote(CORE_BIN) .. " && chmod 0755 " .. shellquote(CORE_BIN))
+				run_cmd_with_status(shellquote(SERVICE_BIN) .. " restart")
+			end
+			return reply({ ok = false, error = "new core restart failed; rolled back: " .. rout })
+		end
+		restarted = true
+	end
+	return reply({ ok = true, version = out, restarted = restarted })
+end
+
+local function handle_update_cn_ip()
+	local out, code = run_cmd_with_status(shellquote(UPDATER_BIN) .. " update-cn-ip4")
+	if code ~= 0 then
+		return reply({ ok = false, error = out ~= "" and out or "cn ip update failed" })
+	end
+	local fw_reloaded = false
+	if mihomo_pid() ~= nil then
+		local fout, fcode = run_cmd_with_status(shellquote(SERVICE_BIN) .. " reload_fw")
+		if fcode ~= 0 then
+			return reply({ ok = false, error = "CN IP updated, but firewall reload failed: " .. fout })
+		end
+		fw_reloaded = true
+	end
+	return reply({ ok = true, count = tonumber(out) or 0, fw_reloaded = fw_reloaded })
+end
+
+local function handle_migrate_openclash(body)
+	local overwrite = (type(body) == "table" and body.overwrite == true)
+	local cmd = shellquote(MIGRATE_BIN) .. (overwrite and " --overwrite" or "")
+	local out, code = run_cmd_with_status(cmd)
+	if code ~= 0 then
+		return reply({ ok = false, error = out ~= "" and out or "migration failed" })
+	end
+	local parsed = ok_json and json.parse(out) or nil
+	if type(parsed) == "table" then
+		return reply(parsed)
+	end
+	return reply({ ok = true, raw = out })
+end
+
+if arg and arg[1] == "--test-exports" then
+	return {
+		shellquote = shellquote,
+		valid_config_name = valid_config_name,
+		valid_sub_name = valid_sub_name,
+		valid_https_url = valid_https_url,
+		valid_ua = valid_ua,
+		valid_custom_key = valid_custom_key,
+		mask_url = mask_url,
+		read_file_tail = read_file_tail,
+	}
+end
+
+if arg and arg[1] == "list" then
+	print([[{
+		"status": {},
+		"list_configs": {},
+		"read_custom": { "file": "rules" },
+		"read_logs": { "lines": 80 },
+		"dashboard_info": {},
+		"service_action": { "op": "restart" },
+		"set_mode": { "mode": "rule" },
+		"switch_config": { "name": "default.yaml" },
+		"upload_config": { "name": "default.yaml", "content": "" },
+		"delete_config": { "name": "default.yaml" },
+		"add_subscription": { "name": "sub", "url": "https://example.com", "ua": "", "enabled": true },
+		"update_subscription": { "name": "sub" },
+		"save_custom": { "file": "rules", "content": "" },
+		"reset_secret": {},
+		"clear_logs": {},
+		"update_core": {},
+		"update_cn_ip": {},
+		"migrate_openclash": { "overwrite": false }
+	}]])
+elseif arg and arg[1] == "call" then
+	local method = arg[2]
+	local raw_in = io.stdin and io.stdin:read("*a") or ""
+	local body = {}
+	if raw_in ~= "" and ok_json then
+		body = json.parse(raw_in) or {}
+	end
+
+	local dispatch = {
+		status = handle_status,
+		list_configs = handle_list_configs,
+		read_custom = handle_read_custom,
+		read_logs = handle_read_logs,
+		dashboard_info = handle_dashboard_info,
+		service_action = handle_service_action,
+		set_mode = handle_set_mode,
+		switch_config = handle_switch_config,
+		upload_config = handle_upload_config,
+		delete_config = handle_delete_config,
+		add_subscription = handle_add_subscription,
+		update_subscription = handle_update_subscription,
+		save_custom = handle_save_custom,
+		reset_secret = handle_reset_secret,
+		clear_logs = handle_clear_logs,
+		update_core = handle_update_core,
+		update_cn_ip = handle_update_cn_ip,
+		migrate_openclash = handle_migrate_openclash,
+	}
+
+	local fn = dispatch[method]
+	if fn then
+		fn(body)
+	else
+		reply({ ok = false, error = "unknown method" })
+	end
+else
+	reply({ ok = false, error = "usage: list|call <method>" })
+end

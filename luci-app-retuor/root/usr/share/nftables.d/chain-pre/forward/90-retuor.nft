@@ -1,0 +1,2 @@
+iifname "retuor0" accept comment "retuor TUN forward in"
+oifname "retuor0" accept comment "retuor TUN forward out"
