@@ -113,6 +113,10 @@ function proxyModeLabel(mode) {
 	return mode || '-';
 }
 
+function coreDisplayName(coreType) {
+	return coreType === 'concord' ? 'Concord 内核 (Rust)' : 'Mihomo 内核';
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
@@ -164,7 +168,6 @@ return view.extend({
 				return;
 			}
 			var host = window.location.hostname;
-			var urlHost = (host.indexOf(':') !== -1 && host.charAt(0) !== '[') ? ('[' + host + ']') : host;
 			var port = info.controller_port || 9090;
 			var secret = info.controller_secret || '';
 			var q = 'hostname=' + encodeURIComponent(host) +
@@ -172,7 +175,8 @@ return view.extend({
 				'&http=true';
 			if (secret)
 				q += '&secret=' + encodeURIComponent(secret);
-			var url = 'http://' + urlHost + ':' + port + '/ui/#/setup?' + q;
+			// Served statically by uhttpd (/www/retuor-ui) so Mihomo and Concord share the exact same panel.
+			var url = window.location.origin + '/retuor-ui/#/setup?' + q;
 			if (popup && !popup.closed) {
 				try {
 					popup.location.href = url;
@@ -292,9 +296,11 @@ return view.extend({
 
 	renderStatusCard: function(st, refreshFn) {
 		var self = this;
+		var activeCore = st.running_core || st.core_type || 'mihomo';
+		var coreLabel = coreDisplayName(activeCore);
 		var badge;
-		if (!st.core_exists) {
-			badge = E('span', { 'class': 'retuor-badge retuor-badge-stop' }, '● 未安装 Mihomo 内核');
+		if (!st.core_exists && !st.running) {
+			badge = E('span', { 'class': 'retuor-badge retuor-badge-stop' }, '● 未安装 ' + coreLabel);
 		} else if (st.running) {
 			badge = E('span', { 'class': 'retuor-badge retuor-badge-ok' }, '● 运行中');
 		} else {
@@ -319,12 +325,14 @@ return view.extend({
 		var zashDisabled = !st.running || st.controller_bind === 'loopback';
 		var zashTitle = st.controller_bind === 'loopback'
 			? '当前仅监听 127.0.0.1，请在「设置 → 面板与端口」切为 lan-guarded 后直连打开'
-			: '在局域网新标签页打开内置 Zashboard 控制面板（仅写权限可用）';
+			: '由 uhttpd 静态托管的 Zashboard 控制面板（Mihomo / Concord 共用，仅写权限可用）';
 
-		var verLabel = !st.core_exists ? '未安装' : (
-			st.restart_required
-				? ('运行 ' + st.running_version + ' / 已装 ' + st.core_version)
-				: ((st.running_version || st.core_version || '已安装') + ' (' + (st.arch || '-') + ')')
+		var verLabel = (!st.core_exists && !st.running) ? '未安装' : (
+			st.core_switch_pending
+				? ('运行 ' + activeCore + ' / 目标 ' + (st.core_type || 'mihomo'))
+				: (st.restart_required
+					? ('运行 ' + st.running_version + ' / 已装 ' + st.core_version)
+					: ((st.running_version || st.core_version || '已安装') + ' (' + (st.arch || '-') + ')'))
 		);
 
 		var titleBadges = [
@@ -334,7 +342,9 @@ return view.extend({
 				? E('span', { 'class': 'retuor-badge retuor-badge-info' }, 'nftables 已接管')
 				: E('span', { 'class': 'retuor-badge retuor-badge-muted' }, '防火墙直通')
 		];
-		if (st.restart_required) {
+		if (st.core_switch_pending) {
+			titleBadges.push(E('span', { 'class': 'retuor-badge retuor-badge-stop' }, '切换内核待重启'));
+		} else if (st.restart_required) {
 			titleBadges.push(E('span', { 'class': 'retuor-badge retuor-badge-stop' }, '新内核待重启'));
 		}
 
@@ -345,7 +355,7 @@ return view.extend({
 			]),
 			E('div', { 'class': 'retuor-stats' }, [
 				E('div', { 'class': 'retuor-stat' }, [
-					E('div', { 'class': 'retuor-stat-label' }, 'Mihomo 内核'),
+					E('div', { 'class': 'retuor-stat-label' }, coreLabel),
 					E('div', { 'class': 'retuor-stat-val' }, verLabel)
 				]),
 				E('div', { 'class': 'retuor-stat' }, [
@@ -595,7 +605,7 @@ return view.extend({
 		}, 5);
 
 		return E('div', { 'class': 'retuor-wrap' }, [
-			E('link', { 'rel': 'stylesheet', 'href': L.resource('retuor/retuor.css') + '?v=1.0.0-4' }),
+			E('link', { 'rel': 'stylesheet', 'href': L.resource('retuor/retuor.css') + '?v=1.1.0-1' }),
 			statusSlot,
 			configsSlot,
 			logsSlot

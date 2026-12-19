@@ -225,6 +225,25 @@ local merged_v6, err_v6 = ym.merge(sample_yaml, cfg_v6_managed, "", "", "")
 assert_true("managed_v6_dns_ok", merged_v6 ~= nil and err_v6 == nil, tostring(err_v6))
 dump_yaml("05_managed_v6", merged_v6)
 assert_true("managed_v6_fakeip6", merged_v6:find('fake-ip-range6: "fc00::/18"', 1, true) ~= nil, "managed fake-ip-range6 missing")
+assert_true("mihomo_emits_external_ui", merged_v6:find("external-ui:", 1, true) ~= nil, "mihomo should emit external-ui")
+
+-- 7. Dual-core: Concord mode omits external-ui while preserving routing-mark & TUN/DNS invariants
+local cfg_concord = {
+	core_type = "concord",
+	proxy_mode = "fake-ip-tun",
+	tun_stack = "mixed",
+	ipv6 = "1",
+	dns_manage = "1",
+	dns_port = "7874",
+	fake_ip_range = "198.18.0.1/16",
+	fake_ip_range6 = "fc00::/18",
+}
+local merged_cc, err_cc = ym.merge(sample_yaml, cfg_concord, "", "", "")
+assert_true("concord_merge_ok", merged_cc ~= nil and err_cc == nil, tostring(err_cc))
+dump_yaml("06_concord_tun", merged_cc)
+assert_true("concord_omits_external_ui", merged_cc:find("external-ui:", 1, true) == nil, "concord must omit external-ui")
+assert_true("concord_keeps_routing_mark", merged_cc:find("routing-mark: 6666", 1, true) ~= nil, "concord must preserve routing-mark: 6666")
+assert_true("concord_keeps_tun_dev", merged_cc:find('device: "retuor0"', 1, true) ~= nil, "concord must preserve retuor0")
 
 print(string.format("test_yaml_merge: %d passed, %d failed", passed, failed))
 if failed > 0 then os.exit(1) end

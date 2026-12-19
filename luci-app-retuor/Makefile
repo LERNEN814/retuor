@@ -1,12 +1,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-retuor
-PKG_VERSION:=1.0.0
-PKG_RELEASE:=3
+PKG_VERSION:=1.1.0
+PKG_RELEASE:=1
 PKG_LICENSE:=GPL-3.0-only
 PKG_MAINTAINER:=retuor
 
-LUCI_TITLE:=Retuor - Minimalist Hardened Mihomo Manager for iStoreOS/OpenWrt fw4
+LUCI_TITLE:=Retuor - Minimalist Hardened Dual-Core (Mihomo + Concord) Manager for iStoreOS/OpenWrt fw4
 LUCI_PKGARCH:=all
 LUCI_DEPENDS:=+luci-base +luci-lua-runtime +kmod-tun +kmod-nft-tproxy +curl +ca-bundle +ip-full
 
@@ -18,6 +18,8 @@ endef
 
 define Package/$(PKG_NAME)/install
 	$(call Package/$(PKG_NAME)/install/default,$(1))
+	mkdir -p $(1)/www
+	ln -sf /usr/share/retuor/ui/zashboard $(1)/www/retuor-ui
 	find $(1) -type d -exec chmod 0755 {} +
 	find $(1) -type f -exec chmod 0644 {} +
 	chmod 0600 $(1)/etc/config/retuor

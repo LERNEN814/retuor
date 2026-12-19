@@ -63,7 +63,14 @@ check("mask_url_hides_token",
 	exp.mask_url("https://sub.example.com/api/v1/sub?token=SUPER_SECRET_123") == "https://sub.example.com/***")
 check("mask_url_empty", exp.mask_url("") == "")
 
--- 8. R-16: Bounded tail reader never loads more than max_bytes
+-- 8. Dual-core helpers
+check("core_normalize_mihomo", exp.normalize_core_type("mihomo") == "mihomo")
+check("core_normalize_concord", exp.normalize_core_type("concord") == "concord")
+check("core_normalize_unknown_defaults", exp.normalize_core_type("meow") == "mihomo")
+check("core_version_base_strips_plus", exp.version_base("v0.1.0+3") == "v0.1.0")
+check("core_version_base_plain", exp.version_base("v1.19.34") == "v1.19.34")
+
+-- 9. R-16: Bounded tail reader never loads more than max_bytes
 local tmp_log = "/tmp/retuor-test-tail.log"
 local f = io.open(tmp_log, "wb")
 for i = 1, 2000 do

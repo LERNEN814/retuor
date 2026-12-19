@@ -1,9 +1,14 @@
 # luci-app-retuor
 
-面向 **NanoPi R3S / iStoreOS 24.10（OpenWrt 24.10 `fw4/nftables`）** 打造的极简、安全加固型 Mihomo 透明代理管理插件（Route B+）。
+面向 **NanoPi R3S / iStoreOS 24.10（OpenWrt 24.10 `fw4/nftables`）** 打造的极简、安全加固型双内核可插拔透明代理管理插件（Route B+：**Mihomo** 默认稳定 + **Concord** 实验性 Rust 低开销内核）。
 
 ## 核心特性与边界说明
 
+- **双内核可插拔架构（Mihomo + Concord）**：
+  - 通过 UCI `retuor.main.core_type`（`mihomo` 默认 | `concord` 实验）切换 `/etc/retuor/core/{mihomo,concord}`；
+  - `yaml_merge.lua` 与 `init.d/retuor` 按内核自动适配启动参数（`mihomo` 传 `-d`/`-f` 与 `SAFE_PATHS`；`concord` 传 `run -c`/`-d` 且校验用 `-t -c`，并自动省略 `external-ui`）；
+  - **Zashboard 面板解耦**：通过 `/www/retuor-ui -> /usr/share/retuor/ui/zashboard` 交由 `uhttpd` 独立静态托管，双内核共用同一面板入口；
+  - **已知边界**：`concord` (`v0.1.0+3`, Rust + `jemalloc LG_PAGE=12`) 在 R3S 实测启动快 2.9×、峰值内存低 ~51%、下载 CPU 低 ~28%–30%，但目前在 `jp_home`（VPNGate OpenVPN `file` provider）上静默返回 `0` 节点；依赖 OpenVPN provider 时请继续使用默认的 `mihomo`。Concord 构建工作流见 `.github/workflows/build-concord.yml`。
 - **零 Ruby、零 Python、零 `luci-compat`**：依赖声明完整（`luci-base`、`luci-lua-runtime`、`kmod-tun`、`kmod-nft-tproxy`、`curl`、`ca-bundle`、`ip-full`），安装包体积约 **2.0 MB**（含完整 Zashboard 面板与 CN IPv4 CIDR 列表）。
 - **纯 `fw4 / nftables` 独立表与预检切换**：全部规则收敛在 `table inet retuor`；重载时先经 `nft -c -f` 校验候选规则，校验失败时保留旧表与路由不中断，通过后单次 `nft -f` 替换，并由 `/usr/share/nftables.d/chain-pre/` 与 `fw4` 共存；`dns_prerouting` 限定仅劫持 LAN 入站接口，避免误伤容器或隧道接口；开启 IPv6 Fake-IP 时自动在 `@local_v6 return` 之前标记 `fake_ip_range6`（默认 `fc00::/18`）。（注：内核 `nft -f` 批次原子切换，策略路由与可选 dnsmasq drop-in 随后同步；停用由独立 `stop` 路径清理。）
 - **DNS 零持久化污染**：默认采用 nftables 53 端口劫持（或可选 `/tmp/dnsmasq.d` 临时 drop-in / `off` 交给 SmartDNS），**绝不持久化改写 `/etc/config/dhcp`**。
@@ -22,9 +27,9 @@
 
 ## 在 NanoPi R3S（iStoreOS）上安装
 
-1. 上传 [GitHub Releases](https://github.com/LERNEN814/retuor/releases) 中的 `luci-app-retuor_1.0.0-3_all.ipk` 到 R3S 的 `/tmp/` 并安装：
+1. 上传 [GitHub Releases](https://github.com/LERNEN814/retuor/releases) 中的 `luci-app-retuor_1.1.0-1_all.ipk` 到 R3S 的 `/tmp/` 并安装：
    ```sh
-   opkg install /tmp/luci-app-retuor_1.0.0-3_all.ipk
+   opkg install /tmp/luci-app-retuor_1.1.0-1_all.ipk
    ```
 2. 命令行导入指定 OpenClash 配置（含 `proxy_provider` 与 Geo 数据，不会修改或删除 `/etc/openclash`），或在 LuCI **服务 → Retuor → 概览** 点击 **「从 OpenClash 补缺导入」**：
    ```sh

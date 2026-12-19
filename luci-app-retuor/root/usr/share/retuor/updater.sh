@@ -15,7 +15,6 @@ COMMON_SH="${RETUOR_COMMON_SH:-$SCRIPT_DIR/common.sh}"
 [ -r "$COMMON_SH" ] && . "$COMMON_SH"
 
 CORE_DIR="${RETUOR_CORE_DIR:-/etc/retuor/core}"
-CORE_BIN="$CORE_DIR/mihomo"
 CONFIG_DIR="${RETUOR_CONFIG_DIR:-/etc/retuor/config}"
 BACKUP_DIR="$CONFIG_DIR/.backup"
 CN_IP4_FILE="${RETUOR_CN_IP4:-/etc/retuor/cn_ip4.txt}"
@@ -23,6 +22,21 @@ YAML_MERGE="${RETUOR_YAML_MERGE:-$SCRIPT_DIR/yaml_merge.lua}"
 FW_SCRIPT="${RETUOR_FW_SCRIPT:-$SCRIPT_DIR/fw.sh}"
 TMP_DIR="/tmp/retuor-upd.$$"
 LOCK_HELD=0
+
+active_core_type() {
+	if command -v retuor_core_type >/dev/null 2>&1; then
+		retuor_core_type
+	else
+		case "$(uci_get core_type mihomo)" in
+			concord) printf 'concord' ;;
+			*) printf 'mihomo' ;;
+		esac
+	fi
+}
+
+active_core_bin() {
+	printf '%s/%s' "$CORE_DIR" "$(active_core_type)"
+}
 
 cleanup() {
 	rm -rf "$TMP_DIR"
@@ -111,7 +125,12 @@ https_curl() {
 
 validate_candidate_yaml() {
 	local src_yaml="$1"
-	local core_to_test="${2:-$CORE_BIN}"
+	local core_to_test="${2:-$(active_core_bin)}"
+	local ctype="${3:-$(basename "$core_to_test" | sed 's/^\.//; s/\.new\..*$//')}"
+	case "$ctype" in
+		concord) ;;
+		*) ctype="mihomo" ;;
+	esac
 	local merged_out="$TMP_DIR/merged-check.yaml"
 
 	if [ ! -s "$src_yaml" ]; then
@@ -132,13 +151,13 @@ validate_candidate_yaml() {
 			echo "YAML merge check failed: $merr" >&2
 			return 1
 		fi
-		# If a Mihomo binary is available, validate the full merged candidate with -t
+		# If the target core binary is available, validate the full merged candidate with -t
 		if [ -x "$core_to_test" ]; then
-			if ! SAFE_PATHS="/usr/share/retuor/ui" "$core_to_test" -t -d /etc/retuor -f "$merged_out" >"$TMP_DIR/core.err" 2>&1; then
+			if ! retuor_core_validate "$ctype" "$core_to_test" "$merged_out" /etc/retuor >"$TMP_DIR/core.err" 2>&1; then
 				local cerr
 				cerr="$(tail -n 3 "$TMP_DIR/core.err" | tr '\n' ' ')"
-				log_msg "ERROR: Mihomo -t rejected candidate config: $cerr"
-				echo "Mihomo validation failed: $cerr" >&2
+				log_msg "ERROR: $ctype -t rejected candidate config: $cerr"
+				echo "$ctype validation failed: $cerr" >&2
 				return 1
 			fi
 		fi
@@ -146,10 +165,107 @@ validate_candidate_yaml() {
 	return 0
 }
 
+update_concord_core() {
+	local arch="$1"
+	if [ "$arch" != "linux-arm64" ]; then
+		log_msg "ERROR: Concord prebuilt musl release currently supports linux-arm64 only (got $arch)"
+		echo "Concord prebuilt binary only supports aarch64/arm64" >&2
+		return 1
+	fi
+
+	local rel_base asset_name dl_url sum_url
+	rel_base="${RETUOR_CONCORD_RELEASE_BASE:-https://github.com/LERNEN814/retuor/releases/download/concord-latest}"
+	asset_name="concord-linux-arm64-musl.gz"
+	dl_url="$(with_proxy_prefix "${rel_base}/${asset_name}")"
+	sum_url="$(with_proxy_prefix "${rel_base}/sha256sums.txt")"
+
+	log_msg "Downloading Concord (${arch}) and sha256sums.txt..."
+	if ! https_curl -m 30 "$sum_url" -o "$TMP_DIR/sha256sums.txt"; then
+		log_msg "ERROR: Fail-Closed: could not download Concord sha256sums.txt; aborting update."
+		echo "Concord SHA256 checksum file unavailable (Fail-Closed)" >&2
+		return 1
+	fi
+
+	local expected
+	expected="$(awk -v f="$asset_name" '$2 == f || $2 == ("*" f) { print tolower($1); exit }' "$TMP_DIR/sha256sums.txt")"
+	if ! printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+		log_msg "ERROR: Fail-Closed: no exact SHA256 entry for $asset_name"
+		echo "No valid SHA256 entry for $asset_name (Fail-Closed)" >&2
+		return 1
+	fi
+
+	local ver_tag=""
+	if https_curl -m 15 "$(with_proxy_prefix "${rel_base}/concord-version.txt")" -o "$TMP_DIR/concord-version.txt" 2>/dev/null; then
+		ver_tag="$(tr -d '\r\n ' < "$TMP_DIR/concord-version.txt" | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._+-]*$' || true)"
+	fi
+	[ -n "$ver_tag" ] || ver_tag="concord-latest"
+
+	if ! https_curl -m 120 --max-filesize 33554432 "$dl_url" -o "$TMP_DIR/$asset_name"; then
+		log_msg "ERROR: Concord download failed: $dl_url"
+		echo "Concord download failed" >&2
+		return 1
+	fi
+
+	local actual
+	actual="$(sha256_of "$TMP_DIR/$asset_name" || true)"
+	if [ -z "$actual" ] || [ "$actual" != "$expected" ]; then
+		log_msg "ERROR: Fail-Closed: SHA256 mismatch for $asset_name (expected=$expected actual=$actual)"
+		echo "SHA256 verification failed" >&2
+		return 1
+	fi
+
+	local target_bin="$CORE_DIR/concord"
+	local staged="$CORE_DIR/.concord.new.$$"
+	if ! gzip -dc "$TMP_DIR/$asset_name" > "$staged"; then
+		rm -f "$staged"
+		log_msg "ERROR: Failed to decompress $asset_name"
+		echo "Decompression failed" >&2
+		return 1
+	fi
+	chmod 0755 "$staged"
+
+	# Concord has no -v/--version flag; verify binary execution via minimal `concord -t -c`!
+	printf 'mode: rule\nproxies: []\nrules:\n  - MATCH,DIRECT\n' > "$TMP_DIR/sanity.yaml"
+	if ! "$staged" -t -c "$TMP_DIR/sanity.yaml" >"$TMP_DIR/sanity.out" 2>&1; then
+		rm -f "$staged"
+		log_msg "ERROR: Downloaded Concord binary failed -t sanity check"
+		echo "Concord binary sanity check failed" >&2
+		return 1
+	fi
+
+	# Validate active config against the NEW Concord binary BEFORE replacing live binary
+	local active_cfg
+	active_cfg="$(uci_get config_file '')"
+	if [ -n "$active_cfg" ] && [ -f "$CONFIG_DIR/$active_cfg" ]; then
+		if ! validate_candidate_yaml "$CONFIG_DIR/$active_cfg" "$staged" concord; then
+			rm -f "$staged"
+			log_msg "ERROR: New Concord binary rejected current active config $active_cfg; aborting swap."
+			return 1
+		fi
+	fi
+
+	if [ -x "$target_bin" ]; then
+		cp -f "$target_bin" "${target_bin}.bak" 2>/dev/null || true
+		chmod 0755 "${target_bin}.bak" 2>/dev/null || true
+	fi
+	mv -f "$staged" "$target_bin"
+	printf '%s\n' "$ver_tag" > "$CORE_DIR/concord.version"
+	chmod 0644 "$CORE_DIR/concord.version"
+	log_msg "Concord core updated successfully (SHA256 + config verified): $ver_tag"
+	echo "$ver_tag"
+}
+
 update_core() {
 	acquire_lock || return 1
 
-	local arch channel api_url tag asset_name dl_url sum_url
+	local target_core="${1:-$(active_core_type)}"
+	case "$target_core" in
+		concord) target_core="concord" ;;
+		mihomo) target_core="mihomo" ;;
+		*) echo "Unsupported core type: $target_core" >&2; return 1 ;;
+	esac
+
+	local arch channel api_url tag asset_name dl_url sum_url core_bin
 	arch="$(detect_arch)"
 	if [ "$arch" = "unsupported" ]; then
 		log_msg "ERROR: Unsupported architecture $(uname -m)"
@@ -158,6 +274,12 @@ update_core() {
 	fi
 
 	mkdir -p "$TMP_DIR" "$CORE_DIR"
+	if [ "$target_core" = "concord" ]; then
+		update_concord_core "$arch"
+		return $?
+	fi
+
+	core_bin="$CORE_DIR/mihomo"
 	channel="$(uci_get core_channel stable)"
 
 	if [ "$channel" = "alpha" ]; then
@@ -234,7 +356,7 @@ update_core() {
 	local active_cfg
 	active_cfg="$(uci_get config_file '')"
 	if [ -n "$active_cfg" ] && [ -f "$CONFIG_DIR/$active_cfg" ]; then
-		if ! validate_candidate_yaml "$CONFIG_DIR/$active_cfg" "$staged"; then
+		if ! validate_candidate_yaml "$CONFIG_DIR/$active_cfg" "$staged" mihomo; then
 			rm -f "$staged"
 			log_msg "ERROR: New Mihomo binary rejected current active config $active_cfg; aborting swap."
 			return 1
@@ -242,11 +364,11 @@ update_core() {
 	fi
 
 	# Keep backup of previous binary before atomic same-FS swap
-	if [ -x "$CORE_BIN" ]; then
-		cp -f "$CORE_BIN" "${CORE_BIN}.bak" 2>/dev/null || true
-		chmod 0755 "${CORE_BIN}.bak" 2>/dev/null || true
+	if [ -x "$core_bin" ]; then
+		cp -f "$core_bin" "${core_bin}.bak" 2>/dev/null || true
+		chmod 0755 "${core_bin}.bak" 2>/dev/null || true
 	fi
-	mv -f "$staged" "$CORE_BIN"
+	mv -f "$staged" "$core_bin"
 	log_msg "Core updated successfully (SHA256 + config verified): $ver_out"
 	echo "$tag"
 }
@@ -279,7 +401,7 @@ update_subscription() {
 	fi
 
 	# Validate candidate BEFORE replacing production file
-	if ! validate_candidate_yaml "$TMP_DIR/sub.yaml" "$CORE_BIN"; then
+	if ! validate_candidate_yaml "$TMP_DIR/sub.yaml" "$(active_core_bin)" "$(active_core_type)"; then
 		return 1
 	fi
 
@@ -396,7 +518,8 @@ update_cn_ip4() {
 
 case "${1:-}" in
 	update-core)
-		update_core
+		shift
+		update_core "${1:-}"
 		;;
 	update-sub)
 		shift
@@ -411,10 +534,10 @@ case "${1:-}" in
 	validate-yaml)
 		shift
 		mkdir -p "$TMP_DIR"
-		validate_candidate_yaml "${1:-}" "${2:-$CORE_BIN}"
+		validate_candidate_yaml "${1:-}" "${2:-$(active_core_bin)}" "${3:-}"
 		;;
 	*)
-		echo "Usage: $0 {update-core|update-sub <name> <url> [ua]|update-all-subs|update-cn-ip4|validate-yaml <file>}" >&2
+		echo "Usage: $0 {update-core [mihomo|concord]|update-sub <name> <url> [ua]|update-all-subs|update-cn-ip4|validate-yaml <file>}" >&2
 		exit 1
 		;;
 esac

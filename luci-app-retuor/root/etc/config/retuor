@@ -1,5 +1,6 @@
 config retuor 'main'
 	option enabled '0'
+	option core_type 'mihomo'
 	option config_file ''
 	option proxy_mode 'fake-ip-tun'
 	option tun_stack 'system'

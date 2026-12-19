@@ -1,0 +1,154 @@
+name: Build Concord (aarch64-musl)
+
+on:
+  workflow_dispatch:
+    inputs:
+      concord_ref:
+        description: "Git tag or commit in concord-net/concord"
+        required: true
+        default: "v0.1.0+3"
+      publish_release:
+        description: "Publish to rolling concord-latest release"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-aarch64-musl:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build dependencies (zig, clang, libclang, cmake, ninja)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev cmake ninja-build pkg-config curl xz-utils git ca-certificates
+          ZIG_VER="0.14.1"
+          curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" \
+            -o /tmp/zig.tar.xz
+          sudo tar -xJf /tmp/zig.tar.xz -C /opt
+          sudo ln -sf "/opt/zig-x86_64-linux-${ZIG_VER}/zig" /usr/local/bin/zig
+          rm -f /tmp/zig.tar.xz
+          zig version
+
+      - name: Checkout concord-net/concord
+        uses: actions/checkout@v4
+        with:
+          repository: concord-net/concord
+          ref: ${{ inputs.concord_ref }}
+          path: concord
+
+      - name: Install Rust target (aarch64-unknown-linux-musl)
+        run: |
+          cd concord
+          rustup show
+          rustup target add aarch64-unknown-linux-musl
+
+      - name: Create zig-based aarch64-musl wrappers
+        run: |
+          mkdir -p "$HOME/musl-wrap"
+          cat > "$HOME/musl-wrap/aarch64-musl-cc" <<'EOF'
+          #!/bin/sh
+          args=""
+          skip_next=0
+          for a in "$@"; do
+            if [ "$skip_next" = "1" ]; then
+              skip_next=0
+              continue
+            fi
+            case "$a" in
+              --target=*) continue ;;
+              -target) skip_next=1; continue ;;
+              -Wl,--fix-cortex-a53-843419|-nostartfiles) continue ;;
+              */self-contained/crt*.o) continue ;;
+              *) args="$args \"$(printf '%s' "$a" | sed 's/"/\\"/g')\"" ;;
+            esac
+          done
+          eval "exec zig cc -target aarch64-linux-musl $args"
+          EOF
+          cat > "$HOME/musl-wrap/aarch64-musl-cxx" <<'EOF'
+          #!/bin/sh
+          args=""
+          skip_next=0
+          for a in "$@"; do
+            if [ "$skip_next" = "1" ]; then
+              skip_next=0
+              continue
+            fi
+            case "$a" in
+              --target=*) continue ;;
+              -target) skip_next=1; continue ;;
+              -Wl,--fix-cortex-a53-843419|-nostartfiles) continue ;;
+              */self-contained/crt*.o) continue ;;
+              *) args="$args \"$(printf '%s' "$a" | sed 's/"/\\"/g')\"" ;;
+            esac
+          done
+          eval "exec zig c++ -target aarch64-linux-musl $args"
+          EOF
+          cat > "$HOME/musl-wrap/aarch64-musl-ar" <<'EOF'
+          #!/bin/sh
+          exec zig ar "$@"
+          EOF
+          cat > "$HOME/musl-wrap/aarch64-musl-ranlib" <<'EOF'
+          #!/bin/sh
+          exec zig ranlib "$@"
+          EOF
+          chmod 0755 "$HOME/musl-wrap/"aarch64-musl-*
+
+      - name: Build static stripped concord (jemalloc LG_PAGE=12)
+        working-directory: concord
+        env:
+          JEMALLOC_SYS_WITH_LG_PAGE: "12"
+        run: |
+          WRAP="$HOME/musl-wrap"
+          CLANG_INC="$(clang -print-resource-dir)/include"
+          ZIG_LIBC="$(zig env | awk -F'"' '/lib_dir/ {print $4}')/libc/include"
+          export CC_aarch64_unknown_linux_musl="$WRAP/aarch64-musl-cc"
+          export CXX_aarch64_unknown_linux_musl="$WRAP/aarch64-musl-cxx"
+          export AR_aarch64_unknown_linux_musl="$WRAP/aarch64-musl-ar"
+          export RANLIB_aarch64_unknown_linux_musl="$WRAP/aarch64-musl-ranlib"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$WRAP/aarch64-musl-cc"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_musl="--target=aarch64-linux-musl -nostdinc -isystem ${CLANG_INC} -isystem ${ZIG_LIBC}/aarch64-linux-musl -isystem ${ZIG_LIBC}/generic-musl -isystem ${ZIG_LIBC}/aarch64-linux-any -isystem ${ZIG_LIBC}/any-linux-any"
+          cargo build --release -p concord-desktop \
+            --target aarch64-unknown-linux-musl \
+            --features jemalloc
+          mkdir -p ../out
+          cp target/aarch64-unknown-linux-musl/release/concord ../out/concord
+          llvm-strip ../out/concord 2>/dev/null || true
+          gzip -9c ../out/concord > ../out/concord-linux-arm64-musl.gz
+          printf '%s\n' "${{ inputs.concord_ref }}" > ../out/concord-version.txt
+          (cd ../out && sha256sum concord-linux-arm64-musl.gz > sha256sums.txt)
+          ls -lh ../out
+          cat ../out/sha256sums.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: concord-linux-arm64-musl
+          path: |
+            out/concord-linux-arm64-musl.gz
+            out/concord-version.txt
+            out/sha256sums.txt
+
+      - name: Publish rolling concord-latest release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view concord-latest >/dev/null 2>&1; then
+            gh release upload concord-latest \
+              out/concord-linux-arm64-musl.gz \
+              out/concord-version.txt \
+              out/sha256sums.txt \
+              --clobber
+          else
+            gh release create concord-latest \
+              out/concord-linux-arm64-musl.gz \
+              out/concord-version.txt \
+              out/sha256sums.txt \
+              --title "Concord Rolling Build (aarch64-musl)" \
+              --notes "Static aarch64-unknown-linux-musl + jemalloc (LG_PAGE=12) build of concord-net/concord (${{ inputs.concord_ref }}) for Retuor dual-core mode." \
+              --prerelease
+          fi

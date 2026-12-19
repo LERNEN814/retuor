@@ -251,7 +251,7 @@ echo "OK: All 36 nftables matrix combinations passed"
 
 echo "=== 8. Build .ipk & enforce strict R-01 permission + R-10 dependency release gate ==="
 sh "$REPO_ROOT/scripts/build-ipk.sh" "$REPO_ROOT/dist"
-IPK="$REPO_ROOT/dist/luci-app-retuor_1.0.0-3_all.ipk"
+IPK="$REPO_ROOT/dist/luci-app-retuor_1.1.0-1_all.ipk"
 test -s "$IPK"
 tar -xzf "$IPK" -C "$TMP_WORK" ./debian-binary ./control.tar.gz ./data.tar.gz
 
@@ -276,8 +276,15 @@ allowed_exec = {
 checked = 0
 for line in out.splitlines():
     parts = line.split()
-    mode, owner, path = parts[0], parts[1], parts[-1]
-    assert owner == "0/0", f"Non-root owner {owner} on {path}"
+    mode, owner = parts[0], parts[1]
+    assert owner == "0/0", f"Non-root owner {owner} on {line}"
+    if mode[0] == "l":
+        assert " -> " in line, f"Malformed symlink: {line}"
+        link_path, target = parts[-3], parts[-1]
+        assert link_path == "./www/retuor-ui" and target == "/usr/share/retuor/ui/zashboard", f"Unexpected symlink: {link_path} -> {target}"
+        checked += 1
+        continue
+    path = parts[-1]
     assert mode[5] == "-" and mode[8] == "-", f"World/group-writable entry: {mode} {path}"
     if mode[0] == "-":
         if path == "./etc/config/retuor":

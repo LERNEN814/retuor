@@ -4,9 +4,9 @@
 
 ## 阶段一：零改动 iLink，直接验证（开箱即用）
 
-1. 在 R3S 上安装 `luci-app-retuor_1.0.0-3_all.ipk`：
+1. 在 R3S 上安装 `luci-app-retuor_1.1.0-1_all.ipk`：
    ```sh
-   opkg install /tmp/luci-app-retuor_1.0.0-3_all.ipk
+   opkg install /tmp/luci-app-retuor_1.1.0-1_all.ipk
    ```
 2. 补缺导入指定 OpenClash 配置、Mihomo 内核与 `proxy_provider` / GeoIP / GeoSite 资产（不会修改或删除 `/etc/openclash`）：
    ```sh
@@ -25,9 +25,9 @@
    - 混合代理端口保持 `7890`，`table inet retuor` 与 `fw4` / iLink 规则零冲突。
    - **iLink 手机端以下功能无需修改即可继续工作**：代理状态、代理组展示、节点切换、延迟测速、活跃连接管理、模式切换、自动故障转移（watchdog）、出口 IP 质量体检（若保留 OpenClash 的 UCI 配置，则 `ip_check` 读取的端口仍为 `7890`）。
 
-## 阶段二：iLink 原生双后端适配（已在 `iLink v1.4.0` 完成）
+## 阶段二：iLink 原生双后端与双内核适配（已在 `iLink v1.4.0` / `v1.5.0` 完成）
 
-> **`iLink v1.4.0` 起已原生支持 Retuor / OpenClash 双后端自动探测**，详见 [LERNEN814/iLink](https://github.com/LERNEN814/iLink)。升级 iLink 客户端与路由器网关至 `v1.4.0` 即可开箱识别 `Retuor`（包括配置目录、自定义规则、订阅校验、日志、`service-control` 与一键升级恢复）。以下为该阶段适配涉及的关键改造清单（备查）：
+> **`iLink v1.4.0` 起已原生支持 Retuor / OpenClash 双后端自动探测，`v1.5.0` 起配合 `retuor 1.1.0-1` 支持 `Mihomo` / `Concord` 双内核识别与一键切换**，详见 [LERNEN814/iLink](https://github.com/LERNEN814/iLink)。升级 iLink 客户端与路由器网关至 `v1.5.0` 即可开箱识别 `Retuor` 并按需切换内核。以下为阶段二适配涉及的关键改造清单（备查）：
 
 1. **`gateway/openclash.lua`**：
    - `current_config()`：优先读 `uci -q get retuor.main.config_file`，回退 `openclash.config.config_path` 与 `/etc/ilink/clash_config`。

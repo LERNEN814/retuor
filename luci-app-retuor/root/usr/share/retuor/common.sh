@@ -177,3 +177,64 @@ retuor_lock_release() {
 	local lock_dir="${1:-$RETUOR_LOCK_DIR}"
 	rm -rf "$lock_dir" 2>/dev/null || true
 }
+
+# Dual-core helpers (strictly allowlisted to mihomo | concord)
+RETUOR_CORE_DIR="${RETUOR_CORE_DIR:-/etc/retuor/core}"
+
+retuor_normalize_core_type() {
+	case "${1:-}" in
+		concord) printf 'concord' ;;
+		*) printf 'mihomo' ;;
+	esac
+}
+
+retuor_core_type() {
+	local t=""
+	if command -v uci >/dev/null 2>&1; then
+		t="$(uci -q get retuor.main.core_type 2>/dev/null || true)"
+	fi
+	retuor_normalize_core_type "$t"
+}
+
+retuor_core_bin() {
+	local t
+	t="$(retuor_normalize_core_type "${1:-$(retuor_core_type)}")"
+	printf '%s/%s' "$RETUOR_CORE_DIR" "$t"
+}
+
+# Exact /proc/<pid>/cmdline argv[0] match (avoids pgrep -f self/substring false positives).
+retuor_core_pid() {
+	local target="$1"
+	local p pid exe
+	for p in /proc/[0-9]*; do
+		[ -r "$p/cmdline" ] || continue
+		pid="${p#/proc/}"
+		exe="$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null | sed -n '1p' || true)"
+		if [ "$exe" = "$target" ]; then
+			printf '%s' "$pid"
+			return 0
+		fi
+	done
+	return 1
+}
+
+retuor_core_any_pid() {
+	retuor_core_pid "$RETUOR_CORE_DIR/mihomo" && return 0
+	retuor_core_pid "$RETUOR_CORE_DIR/concord" && return 0
+	return 1
+}
+
+retuor_core_validate() {
+	local ctype="$1"
+	local cbin="$2"
+	local cfg_file="$3"
+	local work_dir="${4:-/etc/retuor}"
+	case "$ctype" in
+		concord)
+			"$cbin" -t -c "$cfg_file"
+			;;
+		*)
+			SAFE_PATHS="/usr/share/retuor/ui" "$cbin" -t -d "$work_dir" -f "$cfg_file"
+			;;
+	esac
+}

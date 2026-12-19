@@ -364,6 +364,8 @@ local function patch_upstream_dns(section_lines, dns_port, is_fakeip, ipv6, fake
 end
 
 local function build_managed_header(cfg)
+	local core_type = tostring(cfg.core_type or "mihomo"):lower()
+	if core_type ~= "concord" then core_type = "mihomo" end
 	local proxy_mode = cfg.proxy_mode or "fake-ip-tun"
 	local is_tun = (proxy_mode == "fake-ip-tun" or proxy_mode == "redir-host-tun")
 	local is_fakeip = (proxy_mode == "fake-ip-tun" or proxy_mode == "tproxy")
@@ -403,7 +405,9 @@ local function build_managed_header(cfg)
 	lines[#lines + 1] = "find-process-mode: off"
 	lines[#lines + 1] = "routing-mark: 6666"
 	lines[#lines + 1] = "external-controller: " .. yaml_quote(bind_host .. ":" .. tostring(controller_port))
-	lines[#lines + 1] = "external-ui: " .. yaml_quote("/usr/share/retuor/ui/zashboard")
+	if core_type ~= "concord" then
+		lines[#lines + 1] = "external-ui: " .. yaml_quote("/usr/share/retuor/ui/zashboard")
+	end
 	lines[#lines + 1] = "secret: " .. yaml_quote(cfg.controller_secret or "")
 	lines[#lines + 1] = "external-controller-cors:"
 	lines[#lines + 1] = "  allow-private-network: false"

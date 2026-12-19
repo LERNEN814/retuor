@@ -11,8 +11,12 @@ local ok_json, json = pcall(require, "luci.jsonc")
 local ok_nixio, nixio = pcall(require, "nixio")
 local ok_fs, fs = pcall(require, "nixio.fs")
 
-local CORE_BIN = "/etc/retuor/core/mihomo"
-local CORE_BAK = "/etc/retuor/core/mihomo.bak"
+local CORE_DIR = "/etc/retuor/core"
+local CORE_BINS = {
+	mihomo = CORE_DIR .. "/mihomo",
+	concord = CORE_DIR .. "/concord",
+}
+local CONCORD_VER_FILE = CORE_DIR .. "/concord.version"
 local CONFIG_DIR = "/etc/retuor/config"
 local BACKUP_DIR = "/etc/retuor/config/.backup"
 local CUSTOM_FILES = {
@@ -198,7 +202,21 @@ local function mihomo_request(method, path, body_tbl)
 	return json.parse(rbody)
 end
 
-local function mihomo_pid()
+local function normalize_core_type(val)
+	if tostring(val or ""):lower() == "concord" then return "concord" end
+	return "mihomo"
+end
+
+local function configured_core_type()
+	return normalize_core_type(uci_get("retuor.main.core_type", "mihomo"))
+end
+
+local function version_base(v)
+	return (tostring(v or ""):gsub("%+.*$", ""))
+end
+
+-- Exact /proc/<pid>/cmdline argv[0] match across supported cores (mihomo | concord).
+local function active_core_pid()
 	if ok_fs and fs and fs.dir then
 		local dir = fs.dir("/proc")
 		if dir then
@@ -206,16 +224,26 @@ local function mihomo_pid()
 				if entry:match("^%d+$") then
 					local cmd = read_file("/proc/" .. entry .. "/cmdline") or ""
 					local exe = cmd:match("^([^%z]+)")
-					if exe == CORE_BIN then
-						return tonumber(entry)
+					if exe == CORE_BINS.mihomo then
+						return tonumber(entry), "mihomo"
+					elseif exe == CORE_BINS.concord then
+						return tonumber(entry), "concord"
 					end
 				end
 			end
-			return nil
+			return nil, ""
 		end
 	end
-	local pid = trim(capture("pidof mihomo 2>/dev/null | awk '{print $1}'"))
-	return tonumber(pid)
+	local pid = tonumber(trim(capture("pidof mihomo 2>/dev/null | awk '{print $1}'")))
+	if pid then return pid, "mihomo" end
+	pid = tonumber(trim(capture("pidof concord 2>/dev/null | awk '{print $1}'")))
+	if pid then return pid, "concord" end
+	return nil, ""
+end
+
+local function mihomo_pid()
+	local pid = active_core_pid()
+	return pid
 end
 
 local function process_memory_kb(pid)
@@ -233,7 +261,8 @@ local function count_lines(path)
 	return n
 end
 
--- Cache static/mtime-keyed metadata so 5s polling avoids redundant uname/mihomo -v/file scans
+-- Cache static/mtime-keyed metadata so 5s polling avoids redundant uname/mihomo -v/file scans.
+-- NOTE: Concord has NO -v/--version flag; never execute `concord -v` (it enters IPC mode and blocks).
 local function load_static_meta()
 	local cache = {}
 	if ok_json then
@@ -250,20 +279,28 @@ local function load_static_meta()
 		dirty = true
 	end
 
-	local core_stat = fs and fs.stat(CORE_BIN) or nil
-	local core_exists = core_stat ~= nil and core_stat.type == "reg"
-	local core_sig = core_exists and (tostring(core_stat.mtime or 0) .. ":" .. tostring(core_stat.size or 0)) or ""
-	if not core_exists then
-		if cache.core_sig ~= "" then
-			cache.core_sig = ""
-			cache.core_version = ""
+	local m_stat = fs and fs.stat(CORE_BINS.mihomo) or nil
+	local m_exists = m_stat ~= nil and m_stat.type == "reg"
+	local m_sig = m_exists and (tostring(m_stat.mtime or 0) .. ":" .. tostring(m_stat.size or 0)) or ""
+	if not m_exists then
+		if cache.mihomo_sig ~= "" then
+			cache.mihomo_sig = ""
+			cache.mihomo_version = ""
 			dirty = true
 		end
-	elseif cache.core_sig ~= core_sig then
-		local v = trim(capture(shellquote(CORE_BIN) .. " -v 2>/dev/null | head -n 1"))
-		cache.core_version = v:match("(v[%d%.]+[%w%.%-]*)") or v:sub(1, 64)
-		cache.core_sig = core_sig
+	elseif cache.mihomo_sig ~= m_sig then
+		local v = trim(capture(shellquote(CORE_BINS.mihomo) .. " -v 2>/dev/null | head -n 1"))
+		cache.mihomo_version = v:match("(v[%d%.]+[%w%.%-]*)") or v:sub(1, 64)
+		cache.mihomo_sig = m_sig
 		dirty = true
+	end
+
+	local c_stat = fs and fs.stat(CORE_BINS.concord) or nil
+	local c_exists = c_stat ~= nil and c_stat.type == "reg"
+	local c_ver = ""
+	if c_exists then
+		c_ver = trim(read_file(CONCORD_VER_FILE) or "")
+		if c_ver == "" then c_ver = "installed" end
 	end
 
 	local cn_stat = fs and fs.stat(CN_IP4_FILE) or nil
@@ -279,7 +316,14 @@ local function load_static_meta()
 		write_file(CACHE_FILE, json.stringify(cache))
 		fs.chmod(CACHE_FILE, "0600")
 	end
-	return core_exists, cache.core_version or "", cache.arch or "", cache.cn_ip_count or 0
+	return {
+		arch = cache.arch or "",
+		cn_ip_count = cache.cn_ip_count or 0,
+		mihomo_installed = m_exists,
+		mihomo_version = cache.mihomo_version or "",
+		concord_installed = c_exists,
+		concord_version = c_ver,
+	}
 end
 
 local function list_subscriptions_map()
@@ -303,9 +347,12 @@ end
 
 -- Public read-only status (NEVER returns controller_secret or proxy credentials!)
 local function handle_status()
-	local pid = mihomo_pid()
+	local pid, running_core = active_core_pid()
 	local running = pid ~= nil
-	local core_exists, core_version, arch, cn_ip_count = load_static_meta()
+	local core_type = configured_core_type()
+	local meta = load_static_meta()
+	local core_exists = (core_type == "concord") and meta.concord_installed or meta.mihomo_installed
+	local core_version = (core_type == "concord") and meta.concord_version or meta.mihomo_version
 
 	local mode = ""
 	local running_version = ""
@@ -335,18 +382,28 @@ local function handle_status()
 	local oc_stat = fs and fs.stat("/etc/openclash/config") or nil
 	local ilink_stat = fs and fs.stat("/etc/ilink") or nil
 	local secret_set = uci_get("retuor.main.controller_secret", "") ~= ""
-	local restart_required = running and running_version ~= "" and core_version ~= ""
-		and (running_version ~= core_version)
+	local core_mismatch = running and running_core ~= "" and running_core ~= core_type
+	local ver_mismatch = running and not core_mismatch and running_version ~= ""
+		and core_version ~= "" and core_version ~= "installed"
+		and (version_base(running_version) ~= version_base(core_version))
+	local restart_required = core_mismatch or ver_mismatch
 
 	return reply({
 		running = running,
 		api_ok = api_ok,
 		enabled = uci_get("retuor.main.enabled", "0") == "1",
+		core_type = core_type,
+		running_core = running_core,
+		mihomo_installed = meta.mihomo_installed,
+		mihomo_version = meta.mihomo_version,
+		concord_installed = meta.concord_installed,
+		concord_version = meta.concord_version,
 		core_exists = core_exists,
 		core_version = core_version,
 		running_version = running_version,
 		restart_required = restart_required,
-		arch = arch,
+		core_switch_pending = core_mismatch,
+		arch = meta.arch,
 		proxy_mode = uci_get("retuor.main.proxy_mode", "fake-ip-tun"),
 		dns_mode = uci_get("retuor.main.dns_mode", "nft-hijack"),
 		config_file = uci_get("retuor.main.config_file", ""),
@@ -359,7 +416,7 @@ local function handle_status()
 		download_total = download_total,
 		memory_kb = process_memory_kb(pid),
 		nft_active = nft_code == 0,
-		cn_ip_count = cn_ip_count,
+		cn_ip_count = meta.cn_ip_count,
 		openclash_detected = oc_stat ~= nil,
 		ilink_detected = ilink_stat ~= nil,
 	})
@@ -685,25 +742,34 @@ local function handle_clear_logs()
 	return reply({ ok = true })
 end
 
-local function handle_update_core()
-	local out, code = run_cmd_with_status(shellquote(UPDATER_BIN) .. " update-core")
+local function handle_update_core(body)
+	local req_core = type(body) == "table" and tostring(body.core or "") or ""
+	if req_core ~= "" and req_core ~= "mihomo" and req_core ~= "concord" then
+		return reply({ ok = false, error = "invalid core type" })
+	end
+	local target_core = req_core ~= "" and req_core or configured_core_type()
+	local target_bin = CORE_BINS[target_core]
+	local target_bak = target_bin .. ".bak"
+
+	local out, code = run_cmd_with_status(shellquote(UPDATER_BIN) .. " update-core " .. shellquote(target_core))
 	if code ~= 0 then
-		return reply({ ok = false, error = out ~= "" and out or "core update failed" })
+		return reply({ ok = false, core = target_core, error = out ~= "" and out or "core update failed" })
 	end
 	local restarted = false
-	if mihomo_pid() ~= nil then
+	local pid, running_core = active_core_pid()
+	if pid ~= nil and running_core == target_core then
 		local rout, rcode = run_cmd_with_status(shellquote(SERVICE_BIN) .. " restart")
 		if rcode ~= 0 then
 			-- Roll back to previous binary on restart failure
-			if fs and fs.stat(CORE_BAK) then
-				os.execute("cp -f " .. shellquote(CORE_BAK) .. " " .. shellquote(CORE_BIN) .. " && chmod 0755 " .. shellquote(CORE_BIN))
+			if fs and fs.stat(target_bak) then
+				os.execute("cp -f " .. shellquote(target_bak) .. " " .. shellquote(target_bin) .. " && chmod 0755 " .. shellquote(target_bin))
 				run_cmd_with_status(shellquote(SERVICE_BIN) .. " restart")
 			end
-			return reply({ ok = false, error = "new core restart failed; rolled back: " .. rout })
+			return reply({ ok = false, core = target_core, error = "new core restart failed; rolled back: " .. rout })
 		end
 		restarted = true
 	end
-	return reply({ ok = true, version = out, restarted = restarted })
+	return reply({ ok = true, core = target_core, version = out, restarted = restarted })
 end
 
 local function handle_update_cn_ip()
@@ -744,6 +810,8 @@ if arg and arg[1] == "--test-exports" then
 		valid_https_url = valid_https_url,
 		valid_ua = valid_ua,
 		valid_custom_key = valid_custom_key,
+		normalize_core_type = normalize_core_type,
+		version_base = version_base,
 		mask_url = mask_url,
 		read_file_tail = read_file_tail,
 	}
@@ -766,7 +834,7 @@ if arg and arg[1] == "list" then
 		"save_custom": { "file": "rules", "content": "" },
 		"reset_secret": {},
 		"clear_logs": {},
-		"update_core": {},
+		"update_core": { "core": "" },
 		"update_cn_ip": {},
 		"migrate_openclash": { "overwrite": false }
 	}]])

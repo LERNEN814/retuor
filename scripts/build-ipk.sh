@@ -12,8 +12,8 @@ PKG_SRC="$REPO_ROOT/luci-app-retuor"
 OUT_DIR="${1:-$REPO_ROOT/dist}"
 
 PKG_NAME="luci-app-retuor"
-PKG_VERSION="1.0.0"
-PKG_RELEASE="3"
+PKG_VERSION="1.1.0"
+PKG_RELEASE="1"
 PKG_ARCH="all"
 IPK_NAME="${PKG_NAME}_${PKG_VERSION}-${PKG_RELEASE}_${PKG_ARCH}.ipk"
 
@@ -27,8 +27,9 @@ mkdir -p "$STAGE/data/www" "$STAGE/control" "$OUT_DIR"
 cp -r "$PKG_SRC/root/." "$STAGE/data/"
 cp -r "$PKG_SRC/htdocs/." "$STAGE/data/www/"
 
-# Ensure required runtime directories exist in package
+# Ensure required runtime directories and decoupled uhttpd Zashboard symlink exist
 mkdir -p "$STAGE/data/etc/retuor/config" "$STAGE/data/etc/retuor/core" "$STAGE/data/etc/retuor/custom"
+ln -s /usr/share/retuor/ui/zashboard "$STAGE/data/www/retuor-ui"
 
 # Normalize line endings to LF on all text scripts/configs/JS/CSS/JSON
 find "$STAGE/data" -type f \( \
@@ -67,7 +68,7 @@ Section: luci
 Architecture: ${PKG_ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: retuor
-Description: Minimalist, security-hardened Mihomo manager for iStoreOS/OpenWrt fw4 (zero Ruby, pure nftables, Zashboard included).
+Description: Minimalist, security-hardened dual-core (Mihomo + Concord) manager for iStoreOS/OpenWrt fw4 (zero Ruby, pure nftables, uhttpd-hosted Zashboard).
 EOF
 
 cat > "$STAGE/control/conffiles" <<'EOF'

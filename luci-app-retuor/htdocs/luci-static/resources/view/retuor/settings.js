@@ -34,6 +34,7 @@ var callResetSecret = rpc.declare({
 var callUpdateCore = rpc.declare({
 	object: 'luci.retuor',
 	method: 'update_core',
+	params: [ 'core' ],
 	expect: {}
 });
 
@@ -278,10 +279,20 @@ return view.extend({
 		o.remove = function() {};
 
 		/* ==================== Tab 5: 内核与维护 ==================== */
+		var mihomoDesc = st.mihomo_installed ? (st.mihomo_version || '已安装') : '未安装';
+		var concordDesc = st.concord_installed ? (st.concord_version || '已安装') : '未安装';
+
+		o = s.taboption('maintenance', form.ListValue, 'core_type', '代理内核（双内核可插拔）',
+			'Mihomo：' + mihomoDesc + ' · Concord (Rust)：' + concordDesc +
+			(st.running_core ? (' · 当前运行：' + st.running_core) : '') +
+			'（架构：' + (st.arch || '-') + '）。Zashboard 由 uhttpd (/retuor-ui) 独立托管，双内核共用。' +
+			'注：Concord 为实验性低内存/低 CPU 内核（当前 v0.1.0+3 已知在 jp_home OpenVPN file provider 上返回 0 节点，需 OpenVPN 节点请保留 Mihomo）。');
+		o.value('mihomo', 'Mihomo（Go，默认稳定）');
+		o.value('concord', 'Concord（Rust，实验性低开销）');
+		o.default = 'mihomo';
+
 		o = s.taboption('maintenance', form.ListValue, 'core_channel', 'Mihomo 内核通道',
-			'已装内核：' + (st.core_exists ? (st.core_version || '已安装') : '未安装') +
-			(st.running_version ? (' · 运行中：' + st.running_version) : '') +
-			'（架构：' + (st.arch || '-') + '）。更新强制同源 SHA256 Fail-Closed 校验、HTTPS-only 重定向与当前配置 -t 兼容预检。');
+			'更新强制同源 SHA256 Fail-Closed 校验、HTTPS-only 重定向与当前配置 -t 兼容预检。');
 		o.value('stable', 'Official Stable（推荐）');
 		o.value('alpha', 'Prerelease Alpha');
 		o.default = 'stable';
@@ -290,19 +301,38 @@ return view.extend({
 			'留空则直连 GitHub；如需镜像加速请填完整 https:// 前缀（注意：校验文件与内核来自同一前缀，不构成独立第三方签名）。');
 		o.placeholder = 'https://ghfast.top';
 
-		o = s.taboption('maintenance', form.Button, '_update_core', 'Mihomo 内核更新');
-		o.inputtitle = '安全下载、校验并应用';
+		o = s.taboption('maintenance', form.Button, '_update_mihomo', 'Mihomo 内核更新',
+			'当前状态：' + mihomoDesc);
+		o.inputtitle = '更新 Mihomo 内核';
 		o.inputstyle = 'apply';
 		o.onclick = function() {
 			ui.addNotification(null, E('p', '正在下载 Mihomo 内核并执行 SHA256 与配置兼容预检，请稍候...'), 'info');
-			return callUpdateCore().then(function(res) {
+			return callUpdateCore('mihomo').then(function(res) {
 				if (res && res.ok) {
 					ui.addNotification(null, E('p',
-						'内核更新完成（' + (res.version || '') + '）' +
-						(res.restarted ? '，已重启并生效。' : '，当前服务未运行，启动后生效。')
+						'Mihomo 内核更新完成（' + (res.version || '') + '）' +
+						(res.restarted ? '，已重启并生效。' : '，未影响当前运行内核。')
 					), 'info');
 				} else {
-					ui.addNotification(null, E('p', (res && res.error) || '内核更新失败'), 'danger');
+					ui.addNotification(null, E('p', (res && res.error) || 'Mihomo 更新失败'), 'danger');
+				}
+			});
+		};
+
+		o = s.taboption('maintenance', form.Button, '_update_concord', 'Concord 内核更新 (Rust)',
+			'当前状态：' + concordDesc + '（来自 LERNEN814/retuor 的 concord-latest 静态 musl 构建）。');
+		o.inputtitle = '更新 Concord 内核';
+		o.inputstyle = 'action';
+		o.onclick = function() {
+			ui.addNotification(null, E('p', '正在下载 Concord 静态 musl 内核并执行 SHA256 与配置预检，请稍候...'), 'info');
+			return callUpdateCore('concord').then(function(res) {
+				if (res && res.ok) {
+					ui.addNotification(null, E('p',
+						'Concord 内核更新完成（' + (res.version || '') + '）' +
+						(res.restarted ? '，已重启并生效。' : '，切换为 Concord 并保存应用后生效。')
+					), 'info');
+				} else {
+					ui.addNotification(null, E('p', (res && res.error) || 'Concord 更新失败'), 'danger');
 				}
 			});
 		};

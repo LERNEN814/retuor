@@ -5,7 +5,6 @@ START=99
 STOP=10
 USE_PROCD=1
 
-CORE_BIN="/etc/retuor/core/mihomo"
 CONFIG_DIR="/etc/retuor/config"
 RUNTIME_DIR="/tmp/retuor"
 RUNTIME_CFG="$RUNTIME_DIR/config.yaml"
@@ -19,7 +18,7 @@ TUN_DEV="retuor0"
 # shellcheck source=luci-app-retuor/root/usr/share/retuor/common.sh
 [ -r "$COMMON_SH" ] && . "$COMMON_SH"
 
-extra_command "reload_fw" "Validate and atomically reload nftables rules without restarting Mihomo"
+extra_command "reload_fw" "Validate and atomically reload nftables rules without restarting proxy core"
 
 log_msg() {
 	if command -v retuor_log >/dev/null 2>&1; then
@@ -135,13 +134,14 @@ gen_still_valid() {
 wait_ready_for_gen() {
 	local proxy_mode="$1"
 	local my_gen="$2"
+	local core_bin="$3"
 	local i=0
 	if [ "$proxy_mode" = "tproxy" ]; then
 		local port
 		port="$(uci -q get retuor.main.tproxy_port 2>/dev/null || echo 7895)"
 		while [ "$i" -lt 30 ]; do
 			gen_still_valid "$my_gen" || return 2
-			if pgrep -f "$CORE_BIN" >/dev/null 2>&1 && \
+			if retuor_core_pid "$core_bin" >/dev/null 2>&1 && \
 			   (ss -lnt 2>/dev/null | grep -q ":${port} " || netstat -lnt 2>/dev/null | grep -q ":${port} "); then
 				return 0
 			fi
@@ -151,7 +151,7 @@ wait_ready_for_gen() {
 	else
 		while [ "$i" -lt 30 ]; do
 			gen_still_valid "$my_gen" || return 2
-			if pgrep -f "$CORE_BIN" >/dev/null 2>&1 && ip link show "$TUN_DEV" >/dev/null 2>&1; then
+			if retuor_core_pid "$core_bin" >/dev/null 2>&1 && ip link show "$TUN_DEV" >/dev/null 2>&1; then
 				ip link set dev "$TUN_DEV" up 2>/dev/null || true
 				return 0
 			fi
@@ -163,7 +163,7 @@ wait_ready_for_gen() {
 }
 
 start_service() {
-	local enabled
+	local enabled core_type core_bin
 	enabled="$(uci -q get retuor.main.enabled 2>/dev/null || echo 0)"
 	if [ "$enabled" != "1" ]; then
 		cancel_fw_waiter
@@ -171,8 +171,10 @@ start_service() {
 		return 0
 	fi
 
-	if [ ! -x "$CORE_BIN" ]; then
-		log_msg "ERROR: Mihomo core not found at $CORE_BIN. Install via Settings -> Core Update or Migrate."
+	core_type="$(retuor_core_type)"
+	core_bin="$(retuor_core_bin "$core_type")"
+	if [ ! -x "$core_bin" ]; then
+		log_msg "ERROR: $core_type core not found at $core_bin. Install via Settings -> Core & Maintenance or switch core."
 		return 1
 	fi
 
@@ -189,7 +191,7 @@ start_service() {
 
 	# Merge & validate candidate into temp file BEFORE mutating live RUNTIME_CFG
 	local cand_cfg="$RUNTIME_DIR/config.yaml.cand.$$"
-	log_msg "Merging config $(basename "$src_cfg") -> candidate"
+	log_msg "Merging config $(basename "$src_cfg") for core=$core_type -> candidate"
 	if ! /usr/bin/lua "$YAML_MERGE" "$src_cfg" "$cand_cfg" 2>"$RUNTIME_DIR/merge.err"; then
 		log_msg "ERROR: yaml_merge.lua failed: $(head -n 3 "$RUNTIME_DIR/merge.err" | tr '\n' ' ')"
 		rm -f "$cand_cfg" "$RUNTIME_DIR/merge.err"
@@ -199,8 +201,8 @@ start_service() {
 	chmod 0600 "$cand_cfg"
 
 	# Preflight validation BEFORE touching live config, procd, or nftables
-	if ! SAFE_PATHS="/usr/share/retuor/ui" "$CORE_BIN" -t -d /etc/retuor -f "$cand_cfg" >"$RUNTIME_DIR/check.err" 2>&1; then
-		log_msg "ERROR: Mihomo config validation (-t) failed: $(tail -n 3 "$RUNTIME_DIR/check.err" | tr '\n' ' ')"
+	if ! retuor_core_validate "$core_type" "$core_bin" "$cand_cfg" /etc/retuor >"$RUNTIME_DIR/check.err" 2>&1; then
+		log_msg "ERROR: $core_type config validation (-t) failed: $(tail -n 3 "$RUNTIME_DIR/check.err" | tr '\n' ' ')"
 		rm -f "$cand_cfg" "$RUNTIME_DIR/check.err"
 		return 1
 	fi
@@ -215,9 +217,13 @@ start_service() {
 	my_gen="gen-$(date +%s)-$$"
 	printf '%s\n' "$my_gen" > "$GEN_FILE"
 
-	procd_open_instance "mihomo"
-	procd_set_param command "$CORE_BIN" -d /etc/retuor -f "$RUNTIME_CFG"
-	procd_set_param env SAFE_PATHS="/usr/share/retuor/ui"
+	procd_open_instance "$core_type"
+	if [ "$core_type" = "concord" ]; then
+		procd_set_param command "$core_bin" run -c "$RUNTIME_CFG" -d /etc/retuor
+	else
+		procd_set_param command "$core_bin" -d /etc/retuor -f "$RUNTIME_CFG"
+		procd_set_param env SAFE_PATHS="/usr/share/retuor/ui"
+	fi
 	procd_set_param respawn 3600 5 5
 	procd_set_param limits nofile="65535 65535"
 	procd_set_param file "$RUNTIME_CFG"
@@ -230,14 +236,14 @@ start_service() {
 	# Cancelable generation-guarded async firewall activator:
 	# NEVER installs rules on cancellation or timeout!
 	(
-		wait_ready_for_gen "$proxy_mode" "$my_gen"
+		wait_ready_for_gen "$proxy_mode" "$my_gen" "$core_bin"
 		rc=$?
-		if [ "$rc" -eq 0 ] && gen_still_valid "$my_gen" && pgrep -f "$CORE_BIN" >/dev/null 2>&1; then
+		if [ "$rc" -eq 0 ] && gen_still_valid "$my_gen" && retuor_core_pid "$core_bin" >/dev/null 2>&1; then
 			"$FW_SCRIPT" apply || log_msg "ERROR: fw.sh apply failed for $my_gen"
 		elif [ "$rc" -eq 2 ]; then
 			log_msg "Canceled stale firewall activator ($my_gen)."
 		else
-			log_msg "ERROR: Timed out waiting for Mihomo ($proxy_mode); refusing to install intercept rules."
+			log_msg "ERROR: Timed out waiting for $core_type ($proxy_mode); refusing to install intercept rules."
 		fi
 		rm -f "$WAIT_PID_FILE"
 	) >/dev/null 2>&1 &
@@ -253,7 +259,7 @@ stop_service() {
 reload_fw() {
 	local enabled
 	enabled="$(uci -q get retuor.main.enabled 2>/dev/null || echo 0)"
-	if [ "$enabled" = "1" ] && pgrep -f "$CORE_BIN" >/dev/null 2>&1; then
+	if [ "$enabled" = "1" ] && retuor_core_any_pid >/dev/null 2>&1; then
 		"$FW_SCRIPT" reload_wan
 	fi
 }
