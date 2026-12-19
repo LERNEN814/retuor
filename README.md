@@ -22,9 +22,9 @@
 
 ## 在 NanoPi R3S（iStoreOS）上安装
 
-1. 上传 [GitHub Releases](https://github.com/LERNEN814/retuor/releases) 中的 `luci-app-retuor_1.0.0-2_all.ipk` 到 R3S 的 `/tmp/` 并安装：
+1. 上传 [GitHub Releases](https://github.com/LERNEN814/retuor/releases) 中的 `luci-app-retuor_1.0.0-3_all.ipk` 到 R3S 的 `/tmp/` 并安装：
    ```sh
-   opkg install /tmp/luci-app-retuor_1.0.0-2_all.ipk
+   opkg install /tmp/luci-app-retuor_1.0.0-3_all.ipk
    ```
 2. 命令行导入指定 OpenClash 配置（含 `proxy_provider` 与 Geo 数据，不会修改或删除 `/etc/openclash`），或在 LuCI **服务 → Retuor → 概览** 点击 **「从 OpenClash 补缺导入」**：
    ```sh

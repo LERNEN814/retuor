@@ -25,14 +25,17 @@
 
 .retuor-title-row {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
-	gap: 10px;
+	gap: 8px 10px;
+	min-width: 0;
 }
 
 .retuor-title {
 	margin: 0;
 	font-size: 1.15rem;
 	font-weight: 600;
+	white-space: nowrap;
 }
 
 .retuor-badge {
@@ -44,6 +47,8 @@
 	font-size: 0.78rem;
 	font-weight: 600;
 	line-height: 1.4;
+	white-space: nowrap;
+	flex-shrink: 0;
 }
 
 .retuor-badge-ok {
@@ -69,7 +74,7 @@
 
 .retuor-stats {
 	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+	grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
 	gap: 10px;
 	margin-bottom: 16px;
 }
@@ -90,7 +95,7 @@
 .retuor-stat-val {
 	font-size: 0.96rem;
 	font-weight: 600;
-	word-break: break-all;
+	overflow-wrap: anywhere;
 }
 
 .retuor-actions {
@@ -106,6 +111,7 @@
 
 .retuor-mode-group {
 	display: inline-flex;
+	flex-shrink: 0;
 	border-radius: 8px;
 	overflow: hidden;
 	border: 1px solid var(--border-color-medium, rgba(128, 128, 128, 0.28));
@@ -119,6 +125,7 @@
 	font-size: 0.84rem !important;
 	background: transparent !important;
 	color: inherit !important;
+	white-space: nowrap;
 	cursor: pointer;
 }
 

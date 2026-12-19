@@ -199,7 +199,22 @@ local function mihomo_request(method, path, body_tbl)
 end
 
 local function mihomo_pid()
-	local pid = trim(capture("pgrep -f " .. shellquote(CORE_BIN) .. " 2>/dev/null | head -n 1"))
+	if ok_fs and fs and fs.dir then
+		local dir = fs.dir("/proc")
+		if dir then
+			for entry in dir do
+				if entry:match("^%d+$") then
+					local cmd = read_file("/proc/" .. entry .. "/cmdline") or ""
+					local exe = cmd:match("^([^%z]+)")
+					if exe == CORE_BIN then
+						return tonumber(entry)
+					end
+				end
+			end
+			return nil
+		end
+	end
+	local pid = trim(capture("pidof mihomo 2>/dev/null | awk '{print $1}'"))
 	return tonumber(pid)
 end
 

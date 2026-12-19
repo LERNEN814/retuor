@@ -13,7 +13,7 @@ OUT_DIR="${1:-$REPO_ROOT/dist}"
 
 PKG_NAME="luci-app-retuor"
 PKG_VERSION="1.0.0"
-PKG_RELEASE="2"
+PKG_RELEASE="3"
 PKG_ARCH="all"
 IPK_NAME="${PKG_NAME}_${PKG_VERSION}-${PKG_RELEASE}_${PKG_ARCH}.ipk"
 

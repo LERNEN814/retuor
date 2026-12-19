@@ -20,14 +20,14 @@ var callDashboardInfo = rpc.declare({
 var callListConfigs = rpc.declare({
 	object: 'luci.retuor',
 	method: 'list_configs',
-	expect: { configs: [] }
+	expect: {}
 });
 
 var callReadLogs = rpc.declare({
 	object: 'luci.retuor',
 	method: 'read_logs',
 	params: [ 'lines' ],
-	expect: { lines: [] }
+	expect: {}
 });
 
 var callServiceAction = rpc.declare({
@@ -122,7 +122,25 @@ return view.extend({
 		]);
 	},
 
+	showZashboardFallbackModal: function(url) {
+		ui.showModal('打开 Zashboard 面板', [
+			E('p', '浏览器拦截了新标签页自动打开，请点击下方按钮直接访问：'),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, '关闭'),
+				' ',
+				E('a', {
+					'class': 'btn cbi-button-action',
+					'href': url,
+					'target': '_blank',
+					'rel': 'noopener noreferrer',
+					'click': function() { ui.hideModal(); }
+				}, '打开 Zashboard 面板')
+			])
+		]);
+	},
+
 	openZashboard: function(st) {
+		var self = this;
 		if (!st.running || st.controller_bind === 'loopback') {
 			ui.addNotification(null, E('p',
 				st.controller_bind === 'loopback'
@@ -131,13 +149,22 @@ return view.extend({
 			), 'warning');
 			return;
 		}
+		// Open blank tab synchronously inside the click gesture so browsers do not block the popup.
+		var popup = null;
+		try {
+			popup = window.open('about:blank', '_blank');
+		} catch (e) {
+			popup = null;
+		}
 		// Fetch controller secret strictly on-demand via write-ACL `dashboard_info`
 		return callDashboardInfo().then(function(info) {
 			if (!info || !info.ok) {
+				if (popup && !popup.closed) popup.close();
 				ui.addNotification(null, E('p', '无写权限或无法获取面板连接信息'), 'danger');
 				return;
 			}
 			var host = window.location.hostname;
+			var urlHost = (host.indexOf(':') !== -1 && host.charAt(0) !== '[') ? ('[' + host + ']') : host;
 			var port = info.controller_port || 9090;
 			var secret = info.controller_secret || '';
 			var q = 'hostname=' + encodeURIComponent(host) +
@@ -145,9 +172,19 @@ return view.extend({
 				'&http=true';
 			if (secret)
 				q += '&secret=' + encodeURIComponent(secret);
-			var url = 'http://' + host + ':' + port + '/ui/#/setup?' + q;
-			window.open(url, '_blank', 'noopener,noreferrer');
+			var url = 'http://' + urlHost + ':' + port + '/ui/#/setup?' + q;
+			if (popup && !popup.closed) {
+				try {
+					popup.location.href = url;
+					popup.opener = null;
+				} catch (e) {
+					self.showZashboardFallbackModal(url);
+				}
+			} else {
+				self.showZashboardFallbackModal(url);
+			}
 		}).catch(function(err) {
+			if (popup && !popup.closed) popup.close();
 			ui.addNotification(null, E('p', '打开面板失败：' + String(err)), 'danger');
 		});
 	},
@@ -269,7 +306,7 @@ return view.extend({
 			var active = (st.mode || '').toLowerCase() === m;
 			return E('button', {
 				'class': 'retuor-mode-btn' + (active ? ' active' : ''),
-				'disabled': !st.running,
+				'disabled': !st.running ? '' : null,
 				'click': ui.createHandlerFn(self, function() {
 					return callSetMode(m).then(function(res) {
 						if (self.notifyResult(res, '已切换模式：' + label))
@@ -335,7 +372,7 @@ return view.extend({
 			E('div', { 'class': 'retuor-actions' }, [
 				E('button', {
 					'class': 'btn cbi-button-positive',
-					'disabled': st.running,
+					'disabled': st.running ? '' : null,
 					'click': ui.createHandlerFn(self, function() {
 						return callServiceAction('start').then(function(res) {
 							self.notifyResult(res, 'Retuor 已启动');
@@ -354,7 +391,7 @@ return view.extend({
 				}, '重启'),
 				E('button', {
 					'class': 'btn cbi-button-negative',
-					'disabled': !st.running,
+					'disabled': !st.running ? '' : null,
 					'click': ui.createHandlerFn(self, function() {
 						return callServiceAction('stop').then(function(res) {
 							self.notifyResult(res, 'Retuor 已停止并清除防火墙规则');
@@ -364,7 +401,7 @@ return view.extend({
 				}, '停止'),
 				E('button', {
 					'class': 'btn',
-					'disabled': !st.running,
+					'disabled': !st.running ? '' : null,
 					'click': ui.createHandlerFn(self, function() {
 						return callServiceAction('reload_fw').then(function(res) {
 							self.notifyResult(res, 'nftables 规则已校验并重载');
@@ -375,11 +412,12 @@ return view.extend({
 				E('span', { 'class': 'retuor-spacer' }),
 				E('button', {
 					'class': 'btn cbi-button-action',
-					'disabled': zashDisabled,
+					'disabled': zashDisabled ? '' : null,
 					'title': zashTitle,
-					'click': ui.createHandlerFn(self, function() {
+					'click': function(ev) {
+						if (ev && ev.preventDefault) ev.preventDefault();
 						return self.openZashboard(st);
-					})
+					}
 				}, '打开 Zashboard 面板')
 			])
 		];
@@ -410,7 +448,7 @@ return view.extend({
 
 	renderConfigsCard: function(cfgData, refreshFn) {
 		var self = this;
-		var list = (cfgData && cfgData.configs) ? cfgData.configs : [];
+		var list = Array.isArray(cfgData) ? cfgData : ((cfgData && Array.isArray(cfgData.configs)) ? cfgData.configs : []);
 
 		var rows = list.length ? list.map(function(item) {
 			var badges = [ E('strong', item.name) ];
@@ -425,7 +463,7 @@ return view.extend({
 			var ops = [
 				E('button', {
 					'class': 'btn cbi-button-action',
-					'disabled': item.active,
+					'disabled': item.active ? '' : null,
 					'click': ui.createHandlerFn(self, function() {
 						return callSwitchConfig(item.name).then(function(res) {
 							if (self.notifyResult(res, '已切换至 ' + item.name))
@@ -449,7 +487,7 @@ return view.extend({
 
 			ops.push(' ', E('button', {
 				'class': 'btn cbi-button-negative',
-				'disabled': item.active,
+				'disabled': item.active ? '' : null,
 				'click': ui.createHandlerFn(self, function() {
 					if (!window.confirm('确认删除配置文件 ' + item.name + '？')) return;
 					return callDeleteConfig(item.name).then(function(res) {
@@ -510,7 +548,7 @@ return view.extend({
 
 	renderLogsCard: function(logData, refreshFn) {
 		var self = this;
-		var lines = (logData && logData.lines) ? logData.lines : [];
+		var lines = Array.isArray(logData) ? logData : ((logData && Array.isArray(logData.lines)) ? logData.lines : []);
 		return E('div', { 'class': 'retuor-card' }, [
 			E('div', { 'class': 'retuor-header' }, [
 				E('h3', { 'class': 'retuor-title' }, '运行日志'),
@@ -557,7 +595,7 @@ return view.extend({
 		}, 5);
 
 		return E('div', { 'class': 'retuor-wrap' }, [
-			E('link', { 'rel': 'stylesheet', 'href': L.resource('retuor/retuor.css') }),
+			E('link', { 'rel': 'stylesheet', 'href': L.resource('retuor/retuor.css') + '?v=1.0.0-4' }),
 			statusSlot,
 			configsSlot,
 			logsSlot

@@ -4,9 +4,9 @@
 
 ## 阶段一：零改动 iLink，直接验证（开箱即用）
 
-1. 在 R3S 上安装 `luci-app-retuor_1.0.0-2_all.ipk`：
+1. 在 R3S 上安装 `luci-app-retuor_1.0.0-3_all.ipk`：
    ```sh
-   opkg install /tmp/luci-app-retuor_1.0.0-2_all.ipk
+   opkg install /tmp/luci-app-retuor_1.0.0-3_all.ipk
    ```
 2. 补缺导入指定 OpenClash 配置、Mihomo 内核与 `proxy_provider` / GeoIP / GeoSite 资产（不会修改或删除 `/etc/openclash`）：
    ```sh
